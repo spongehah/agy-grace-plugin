@@ -88,6 +88,7 @@ const usageOf = a => a.usage.find(u => u.hours === Number($("period").value))
 function order(a, key) {
   const u = usageOf(a)
   switch (key) {
+    case "joined": return Date.parse(a.joinedAt)
     case "quota": return Math.min(...windowsOf(a).filter(current).map(w => 100-w.used))
     case "reset": return Math.min(...windowsOf(a).filter(current).map(w => Date.parse(w.resetsAt)).filter(Number.isFinite))
     case "last": return Date.parse(a.lastUsed)
@@ -156,7 +157,7 @@ function details(a) {
     [u.input,u.output,u.input+u.output,u.cacheRead].map(tokenCell).join("")+'</tr>').join("")
   const units = '<label>Token 单位 <select class="token-unit">'+tokenUnits.map(([v,label]) =>
     '<option value="'+v+'" '+(v===tokenUnit?"selected":"")+'>'+label+'</option>').join("")+'</select></label>'
-  return '<tr><td class="details" colspan="9"><strong>'+esc(a.user)+'</strong> · '+esc(a.plan || "未知套餐")+
+  return '<tr><td class="details" colspan="10"><strong>'+esc(a.user)+'</strong> · '+esc(a.plan || "未知套餐")+
     (a.until ? " · 套餐到期 "+date(a.until) : "")+" · 最近使用 "+date(a.lastUsed)+
     '<p>账号默认代理 · '+esc([a.proxy.name,a.proxy.url,a.proxy.source].filter(Boolean).join(" · "))+'</p>'+
     a.tags.map(t => '<p>'+tag(t)+' '+esc([t.model,t.detail,t.until && "至 "+date(t.until)].filter(Boolean).join(" · "))+'</p>').join("")+
@@ -170,12 +171,14 @@ $("rows").addEventListener("change", event => {
 })
 function accountRow(a) {
   const id = esc(a.id), checked = selected.has(a.id), open = openRows.has(a.id), u = usageOf(a)
+  const joined = a.joinedAt ? new Date(a.joinedAt) : null
   return '<tr data-id="'+id+'" class="'+(checked?"checked":"")+'"><td><input type="checkbox" aria-label="选择 '+esc(a.user)+'" '+(checked?"checked":"")+'></td>'+
     '<td><button class="expand" data-action="expand" aria-expanded="'+open+'"><span title="'+esc(a.user)+'">'+esc(a.name || a.user)+'</span></button>'+
     (a.name && a.name!==a.user ? '<small class="clip">'+esc(a.user)+'</small>' : "")+'<small>'+esc(a.plan || "—")+'</small></td>'+
     '<td><div class="tags">'+a.tags.map(tag).join("")+'</div></td><td><span class="clip">'+esc(a.proxy.name)+'</span><small class="clip" title="'+esc(a.proxy.url)+'">'+esc(a.proxy.url || a.proxy.source)+'</small></td>'+
     '<td>'+quota(a)+'</td><td>'+(u ? number(u.calls)+" 次 · "+number(u.errors)+' 失败<small>'+countWords(u.input+u.output)+' Token</small>' : "—")+'</td>'+
-    '<td data-lane="'+id+'"></td><td title="'+date(a.lastUsed)+'">'+ago(a.lastUsed)+'</td>'+
+    '<td data-lane="'+id+'"></td><td>'+(joined ? joined.toLocaleDateString("zh-CN")+'<small>'+joined.toLocaleTimeString("zh-CN",{hour12:false})+'</small>' : "—")+'</td>'+
+    '<td title="'+date(a.lastUsed)+'">'+ago(a.lastUsed)+'</td>'+
     '<td class="actions"><button data-action="refresh" title="读取此账号的官方额度" '+(refreshing.has(a.id)?"disabled":"")+'>'+(refreshing.has(a.id)?"读取中":"刷新")+'</button>'+
     '<button data-action="proxy">代理</button><button data-action="'+(a.on?'off" class="danger':'on')+'" '+(state.admin?"":'disabled title="需配置本机 Admin 密钥"')+'>'+(a.on?"停用":"启用")+'</button></td></tr>'+(open ? details(a) : "")
 }
@@ -214,7 +217,7 @@ function draw(reset = false) {
   const focus = document.activeElement, row = focus.closest("tr[data-id]")
   const scroll = document.querySelector(".scroll"), top = scroll.scrollTop, left = scroll.scrollLeft
   $("rows").innerHTML = rows.map(proxyPage ? proxyRow : accountRow).join("") ||
-    '<tr><td class="empty" colspan="'+(proxyPage?4:9)+'">'+(readError ? "暂时无法读取数据" : state.accounts.length || proxyPage ? "没有匹配的记录" : "未发现 agy-cli 账号")+'</td></tr>'
+    '<tr><td class="empty" colspan="'+(proxyPage?4:10)+'">'+(readError ? "暂时无法读取数据" : state.accounts.length || proxyPage ? "没有匹配的记录" : "未发现 agy-cli 账号")+'</td></tr>'
   if (row && !reset) {
     const target = [...$("rows").querySelectorAll("tr[data-id]")].find(tr => tr.dataset.id === row.dataset.id)
     target?.querySelector(focus.dataset.action ? '[data-action="'+focus.dataset.action+'"]' : "input")?.focus({preventScroll:true})
@@ -287,9 +290,16 @@ async function poll() {
     else drawLanes()
   }
 }
+function setDirection(down) {
+  descending = down
+  $("direction").textContent = descending ? "↓" : "↑"
+  $("direction").setAttribute("aria-label", descending ? "降序" : "升序")
+}
 function resetFilters() {
-  for (const id of ["query","status","pool","plan","proxy","sort"]) $(id).value = ""
-  $("direction").disabled = true
+  for (const id of ["query","status","pool","plan","proxy"]) $(id).value = ""
+  $("sort").value = "joined"
+  $("direction").disabled = false
+  setDirection(true)
   metric = ""
   selected.clear()
   overview()
@@ -451,9 +461,7 @@ for (const id of ["status","proxy","plan","pool","size","period","sort"]) $(id).
   draw(true)
 }
 $("direction").onclick = () => {
-  descending = !descending
-  $("direction").textContent = descending ? "↓" : "↑"
-  $("direction").setAttribute("aria-label", descending ? "降序" : "升序")
+  setDirection(!descending)
   draw(true)
 }
 for (const id of ["prev","next"]) $(id).onclick = () => {
@@ -589,5 +597,5 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !modal.open) { reload(); poll() }
 })
 navigate(false)
-$("rows").innerHTML = '<tr><td colspan="9" class="empty">正在读取数据…</td></tr>'
+$("rows").innerHTML = '<tr><td colspan="10" class="empty">正在读取数据…</td></tr>'
 reload()

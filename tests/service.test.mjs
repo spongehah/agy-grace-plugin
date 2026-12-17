@@ -55,6 +55,22 @@ for (const size of [10, 100, 500]) test("redacted snapshot with " + size + " acc
   assert.equal((await manager.usage()).stats["0"].usage.length, 3)
 }, size))
 
+test("account joinedAt normalizes login seen without changing Magpie's primary account", () => fixture(async ({ manager, load, save }) => {
+  const logins = await load("logins")
+  logins[0].seen = "2026-12-17T17:30:00.123456789+08:00"
+  logins[1].seen = "2026-12-01T02:00:00Z"
+  logins[1].first = true
+  logins[2].seen = "not-a-timestamp"
+  logins[3].seen = "0001-01-01T00:00:00Z"
+  // The last login has no seen field.
+  await save("logins", logins)
+  const { accounts } = await manager.state()
+  assert.deepEqual(Object.fromEntries(accounts.map(a => [a.id, a.joinedAt])), {
+    0: "2026-12-17T09:30:00.123Z", 1: "2026-12-01T02:00:00.000Z", 2: null, 3: null, 4: null,
+  })
+  assert.deepEqual(accounts.filter(a => a.first).map(a => a.id), ["1"])
+}, 5))
+
 linux("batch proxy changes preserve unrelated fields and reject stale edits", () => fixture(async ({ manager, load, save }) => {
   const { revision } = await manager.state()
   const args = { revision, ids: ["0", "1"], choice: "@jp" }

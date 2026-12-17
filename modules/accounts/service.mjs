@@ -37,7 +37,10 @@ function accounts(logins, auth) {
     used.add(key)
     ids.add(id)
     const resumes = l.offUntil && !(Date.parse(l.offUntil) > Date.now())
+    // Magpie stamps a newly discovered plugin login slot with Seen.
+    const seen = typeof l.seen === "string" ? Date.parse(l.seen) : NaN
     return { id, user, key, home: l.home, first: first === l, on: first === l || !!l.on || !!resumes,
+      joinedAt: seen > 0 ? new Date(seen).toISOString() : null,
       plan: l.plan, lapsed: l.lapsed, paused: !!l.paused, offUntil: l.offUntil }
   })
 }
@@ -140,6 +143,7 @@ export function createManager(store, gateway, directory) {
       const status = accountStatus({ id, user, login, provider, rests, notices, quotas, misses, live })
       const active = live?.account.logins?.find(l => l.user === user)
       return { id: login.id, user, name: provider.accountNames?.[key] || user, on, first,
+        joinedAt: login.joinedAt,
         plan: active?.plan || login.plan || quotas?.[id + "/" + key]?.quota?.plan || "",
         until: active?.until || quotas?.[id + "/" + key]?.quota?.until || null,
         proxy: accountProxy(provider, key, settings, proxies),

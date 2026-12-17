@@ -47,6 +47,13 @@ main { padding:20px 2.6vw; max-width:2050px; margin:auto }
 .spacer { flex:1 }
 #batch { background:var(--mark); color:var(--accent); padding-block:8px }
 #batch button { min-height:28px; padding-block:3px }
+#probeBar { padding-top:0 }
+#probeBar button { min-height:30px; padding-block:3px }
+#probeRun { color:var(--accent); background:var(--mark); font-weight:600 }
+#probeProgress { color:var(--soft); font-size:12px }
+.probe-error { max-width:190px; white-space:normal; overflow-wrap:anywhere; color:var(--bad) }
+.probe-country[title] { cursor:help; text-decoration:underline dotted var(--soft); text-underline-offset:4px }
+td button[data-probe]:disabled { color:var(--soft) }
 .scroll { overflow:auto; max-height:max(320px, calc(100dvh - 338px)) }
 table { border-collapse:separate; border-spacing:0; white-space:nowrap; width:100%; text-align:left }
 th,td { padding:8px 11px; border-bottom:1px solid var(--line) }

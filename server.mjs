@@ -2,7 +2,7 @@ import { timingSafeEqual } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { problem } from "./core/gateway.mjs"
 
-const routes = new Set(["GET state", "GET lanes", "GET usage", "GET costs", "POST proxy", "POST preview", "POST import", "POST toggle", "POST refresh", "POST admin"])
+const routes = new Set(["GET state", "GET lanes", "GET usage", "GET costs", "POST proxy", "POST probe", "POST preview", "POST import", "POST toggle", "POST refresh", "POST admin"])
 const types = { "index.html": "text/html", "app.css": "text/css", "app.js": "text/javascript" }
 // Pin the UI to this loaded handler even if Git updates its files in place.
 const files = new Map(Object.entries(types).map(([name, type]) => [

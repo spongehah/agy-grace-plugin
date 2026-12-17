@@ -248,9 +248,108 @@ function accountRow(a) {
     '<td class="actions"><button data-action="refresh" title="读取此账号的官方额度" '+(refreshing.has(a.id)?"disabled":"")+'>'+(refreshing.has(a.id)?"读取中":"刷新")+'</button>'+
     '<button data-action="proxy">代理</button><button data-action="'+(a.on?'off" class="danger':'on')+'" '+(state.admin?"":'disabled title="需配置本机 Admin 密钥"')+'>'+(a.on?"停用":"启用")+'</button></td></tr>'+(open ? details(a) : "")
 }
+// A saved proxy ID survives edits. Scope selections and readings to its current connection.
+const probeSelection = new Map(), probeResults = new Map()
+const canProbe = p => p.testKey && !/^ssh:\/\//i.test(p.url)
+const regions = Intl.DisplayNames && new Intl.DisplayNames("zh-CN", {type:"region"})
+let probing
+function country(code) {
+  if (!code) return "—"
+  const loc = String(code).toUpperCase()
+  return /^[A-Z]{2}$/.test(loc) && regions ? regions.of(loc) || loc : loc
+}
+function reconcileProbes() {
+  const current = new Map(state.proxies.filter(canProbe).map(p => [p.id,p.testKey]))
+  for (const [id,key] of probeSelection) if (current.get(id) !== key) probeSelection.delete(id)
+  for (const [id,r] of probeResults) if (current.get(id) !== r.key) probeResults.delete(id)
+}
+function probeCells(p) {
+  const result = probeResults.get(p.id)
+  let status = '<span class="muted">未测试</span>', latency = "—", location = "—"
+  if (!canProbe(p)) status = '<span class="muted">请在 Magpie 中测试</span>'
+  else if (result?.pending) status = '<span class="tag info">测试中…</span>'
+  else if (result) {
+    const label = result.ok ? '<span class="tag ok">连接成功</span>' :
+      '<span class="tag bad">测试失败</span><small class="probe-error">'+esc(result.error || "未能连接")+'</small>'
+    status = '<div title="'+esc(date(result.at*1000))+'">'+label+'</div>'
+    if (result.member) status += '<small class="clip">'+esc(result.member)+'</small>'
+    if (result.ok && Number.isFinite(result.ms)) latency = number(result.ms)+" ms"
+    if (result.ok) location = '<span class="probe-country" title="'+esc(result.ip)+'">'+esc(country(result.loc))+'</span>'
+  }
+  return '<td class="probe-status">'+status+'</td><td class="probe-latency">'+latency+'</td><td class="probe-location">'+location+'</td>'
+}
 function proxyRow(p) {
   const matches = state.accounts.filter(a => a.proxy.name === p.name)
-  return '<tr><td><strong>'+esc(p.name)+'</strong></td><td>'+esc(p.url)+'</td><td>'+number(p.uses)+'</td><td><button data-proxy="'+esc(p.name)+'">'+matches.length+' 个账号 →</button></td></tr>'
+  const disabled = !canProbe(p), checked = probeSelection.has(p.id)
+  return '<tr data-proxy-id="'+esc(p.id)+'" class="'+(checked?"checked":"")+'">'+
+    '<td><input type="checkbox" aria-label="选择代理 '+esc(p.name)+'" '+(checked?"checked ":"")+(disabled?"disabled":"")+'></td>'+
+    '<td><strong>'+esc(p.name)+'</strong></td><td>'+esc(p.url)+'</td>'+probeCells(p)+
+    '<td>'+number(p.uses)+'</td><td><button data-proxy="'+esc(p.name)+'">'+matches.length+' 个账号 →</button></td>'+
+    '<td><button data-probe '+(disabled || probing?"disabled":"")+'>测试</button></td></tr>'
+}
+function drawProbeBar() {
+  const visible = [...$("rows").querySelectorAll("tr[data-proxy-id] input:enabled")]
+  const selected = visible.filter(input => input.checked).length
+  $("probeCheck").disabled = !visible.length
+  $("probeCheck").checked = selected > 0 && selected === visible.length
+  $("probeCheck").indeterminate = selected > 0 && selected < visible.length
+  const n = filtered.filter(canProbe).length, count = probeSelection.size
+  $("probeAll").disabled = !n
+  $("probeClear").hidden = !count
+  $("probeRun").disabled = !!probing || !n
+  $("probeRun").textContent = count ? "测试已选（"+count+"）" : "测试全部筛选结果（"+n+"）"
+  $("probeStop").hidden = !probing
+  $("probeStop").disabled = !!probing?.stop
+  $("probeProgress").textContent = probing ?
+    (probing.stop ? "等待已发出的请求完成" : "正在测试")+" · "+probing.done+" / "+probing.total+" · 失败 "+probing.failed : ""
+}
+async function runProbes(items) {
+  if (probing || !items.length) return
+  const job = probing = {total:items.length, done:0, failed:0, skipped:0, stop:false}
+  let next = 0
+  function update(p) {
+    if (!proxyPage) return
+    const row = [...$("rows").rows].find(r => r.dataset.proxyId === p.id)
+    // Refresh only the test columns so checkboxes and focus stay put.
+    if (row) {
+      row.querySelector(".probe-latency").remove()
+      row.querySelector(".probe-location").remove()
+      row.querySelector(".probe-status").outerHTML = probeCells(p)
+    }
+    drawProbeBar()
+  }
+  async function worker() {
+    while (!job.stop && next < items.length) {
+      const p = items[next++]
+      if (!state.proxies.some(current => current.id === p.id && current.testKey === p.testKey)) {
+        job.done++
+        job.skipped++
+        continue
+      }
+      const ticket = {key:p.testKey, pending:true}
+      probeResults.set(p.id,ticket)
+      update(p)
+      let result
+      try { result = await api("probe",{id:p.id,testKey:p.testKey}) }
+      catch (error) { result = {ok:false,error:error.message} }
+      job.done++
+      if (probeResults.get(p.id) !== ticket) {
+        job.skipped++
+        continue
+      }
+      if (!result.ok) job.failed++
+      probeResults.set(p.id,{...result,key:p.testKey})
+      update(p)
+    }
+  }
+  draw()
+  try { await Promise.all(Array.from({length:Math.min(3,items.length)}, worker)) }
+  finally {
+    probing = null
+    if (proxyPage) draw()
+  }
+  if (items.length>1 || job.skipped) notify((job.stop ? "测试已停止 " : "测试完成 ")+job.done+" / "+job.total+" · 失败 "+job.failed+
+    (job.skipped ? " · 配置变更，跳过 "+job.skipped : ""))
 }
 function drawLanes() {
   if ($("active")) $("active").textContent = lanes ? state.accounts.reduce((n,a) => n + (lanes[a.id]?.busy || 0),0) : "—"
@@ -283,7 +382,7 @@ function draw(reset = false) {
   const focus = document.activeElement, row = focus.closest("tr[data-id]")
   const scroll = document.querySelector(".scroll"), top = scroll.scrollTop, left = scroll.scrollLeft
   $("rows").innerHTML = rows.map(proxyPage ? proxyRow : accountRow).join("") ||
-    '<tr><td class="empty" colspan="'+(proxyPage?4:10)+'">'+(readError ? "暂时无法读取数据" : state.accounts.length || proxyPage ? "没有匹配的记录" : "未发现 agy-cli 账号")+'</td></tr>'
+    '<tr><td class="empty" colspan="'+(proxyPage?9:10)+'">'+(readError ? "暂时无法读取数据" : state.accounts.length || proxyPage ? "没有匹配的记录" : "未发现 agy-cli 账号")+'</td></tr>'
   if (row && !reset) {
     const target = [...$("rows").querySelectorAll("tr[data-id]")].find(tr => tr.dataset.id === row.dataset.id)
     target?.querySelector(focus.dataset.action ? '[data-action="'+focus.dataset.action+'"]' : "input")?.focus({preventScroll:true})
@@ -293,6 +392,7 @@ function draw(reset = false) {
   $("prev").disabled = page===1
   $("next").disabled = page===pages
   drawSelection()
+  if (proxyPage) drawProbeBar()
   drawLanes()
   scroll.scrollTop = reset ? 0 : top
   scroll.scrollLeft = left
@@ -307,6 +407,7 @@ async function reload() {
   loading = $("reload").disabled = true
   try {
     state = await api("state")
+    reconcileProbes()
     const ids = new Set(state.accounts.map(a => a.id))
     for (const set of [selected,openRows]) for (const id of set) if (!ids.has(id)) set.delete(id)
     choices()
@@ -369,6 +470,7 @@ function resetFilters() {
   setDirection(true)
   metric = ""
   selected.clear()
+  probeSelection.clear()
   overview()
   draw(true)
 }
@@ -377,9 +479,9 @@ function navigate(proxies) {
   $("accounts").setAttribute("aria-pressed",String(!proxies))
   $("proxies").setAttribute("aria-pressed",String(proxies))
   for (const id of ["metrics","status","proxy","plan","pool","sort","direction","head"]) $(id).hidden = proxies
-  $("upload").hidden = $("proxyHead").hidden = !proxies
+  $("upload").hidden = $("proxyHead").hidden = $("probeBar").hidden = !proxies
   $("query").placeholder = proxies ? "搜索代理名称或地址" : "搜索邮箱、别名、代理名称或地址"
-  $("note").textContent = proxies ? "命名代理由 Magpie 共用。导入更新名称后，已有绑定继续使用相同的代理 ID。" :
+  $("note").textContent = proxies ? "测试通过代理访问 Cloudflare，悬停在国家或地区上可查看出口 IP。命名代理由 Magpie 共用，更名不影响原有绑定。" :
     "在账号行空白处上下拖动可批量勾选，从已选行拖动可取消勾选。点击账号查看明细，行内刷新会向 agy 请求该账号的额度。"
   resetFilters()
   if (!proxies && lastRead) poll()
@@ -572,7 +674,7 @@ $("accounts").onclick = () => navigate(false)
 $("proxies").onclick = () => navigate(true)
 $("reload").onclick = () => { reload(); poll() }
 $("clear").onclick = resetFilters
-$("query").oninput = () => { selected.clear(); draw(true) }
+$("query").oninput = () => { selected.clear(); probeSelection.clear(); draw(true) }
 for (const id of ["status","proxy","plan","pool","size","period","sort"]) $(id).onchange = () => {
   if (["status","proxy","plan","pool"].includes(id)) selected.clear()
   $("direction").disabled = !$("sort").value
@@ -590,6 +692,10 @@ for (const id of ["prev","next"]) $(id).onclick = () => {
 $("rows").onclick = event => {
   const button = event.target.closest("button")
   if (!button) return
+  if (button.hasAttribute("data-probe")) {
+    const id = button.closest("tr").dataset.proxyId
+    return runProbes(state.proxies.filter(p => p.id === id && canProbe(p)))
+  }
   if (button.dataset.proxy) {
     navigate(false)
     $("proxy").value = button.dataset.proxy
@@ -613,6 +719,15 @@ function selectRow(row, checked) {
   row.classList.toggle("checked",checked)
 }
 $("rows").onchange = event => {
+  if (event.target.matches("tr[data-proxy-id] input")) {
+    const row = event.target.closest("tr"), id = row.dataset.proxyId
+    const p = state.proxies.find(p => p.id === id)
+    if (!p || !canProbe(p)) return
+    if (event.target.checked) probeSelection.set(id,p.testKey)
+    else probeSelection.delete(id)
+    row.classList.toggle("checked",event.target.checked)
+    return drawProbeBar()
+  }
   if (!event.target.matches('tr[data-id] input[type="checkbox"]')) return
   selectRow(event.target.closest("tr"), event.target.checked)
   drawSelection()
@@ -697,6 +812,25 @@ $("all").onclick = () => { filtered.forEach(a => selected.add(a.id)); draw() }
 $("cancel").onclick = () => { selected.clear(); draw() }
 $("batch").onclick = event => {
   if (event.target.dataset.action) edit(event.target.dataset.action,state.accounts.filter(a => selected.has(a.id)))
+}
+$("probeCheck").onchange = () => {
+  const ids = new Set([...$("rows").rows].map(r => r.dataset.proxyId))
+  for (const p of filtered) {
+    if (!ids.has(p.id) || !canProbe(p)) continue
+    if ($("probeCheck").checked) probeSelection.set(p.id,p.testKey)
+    else probeSelection.delete(p.id)
+  }
+  draw()
+}
+$("probeAll").onclick = () => {
+  for (const p of filtered.filter(canProbe)) probeSelection.set(p.id,p.testKey)
+  draw()
+}
+$("probeClear").onclick = () => { probeSelection.clear(); draw() }
+$("probeRun").onclick = () => runProbes(filtered.filter(p => canProbe(p) && (!probeSelection.size || probeSelection.has(p.id))))
+$("probeStop").onclick = () => {
+  if (probing) probing.stop = true
+  drawProbeBar()
 }
 $("upload").onclick = () => $("file").click()
 $("file").onchange = async () => {

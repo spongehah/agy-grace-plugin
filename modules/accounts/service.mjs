@@ -3,7 +3,7 @@ import { problem } from "../../core/gateway.mjs"
 import { accountStatus } from "./status.mjs"
 import { periods } from "../../core/periods.mjs"
 import { createUsageReader, emptyUsage } from "./usage.mjs"
-import { listProxies, previewImport, applyImport } from "../proxies/service.mjs"
+import { createProbe, listProxies, previewImport, applyImport } from "../proxies/service.mjs"
 
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 const keyOf = user => user.trim().toLowerCase()
@@ -270,7 +270,7 @@ export function createManager(store, gateway, directory) {
     return { ok: outcome !== "failed", outcome }
   }
 
-  return { state, lanes, costs, usage: stats, refresh, admin: ({ key }) => gateway.configure(key),
+  return { state, lanes, costs, usage: stats, refresh, probe: createProbe(store), admin: ({ key }) => gateway.configure(key),
     preview: data => imports(data, false), import: data => imports(data, true),
     proxy: data => change(data, false), toggle: data => change(data, true) }
 }

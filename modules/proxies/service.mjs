@@ -1,4 +1,6 @@
-import { randomBytes } from 'node:crypto'
+import { createHmac, randomBytes } from 'node:crypto'
+import { problem } from '../../core/gateway.mjs'
+import { testProxy } from './probe.mjs'
 
 // Never expose a saved login, SSH key, query string or the imported proxy_key.
 function address(raw) {
@@ -38,14 +40,65 @@ function accountUses(providers) {
   return uses
 }
 
+// Invalidate results when a proxy or a group member changes. A per-process
+// key keeps the fingerprint from exposing a reusable password hash.
+const signingKey = randomBytes(32)
+function testKey(proxy, byID) {
+  const members = proxy.members?.map(id => byID.get(id))
+  return createHmac('sha256', signingKey).update(JSON.stringify([proxy, members])).digest('hex')
+}
+
 export function listProxies(settings, providers) {
   const uses = accountUses(providers)
-  return savedProxies(settings).map(p => ({
+  const saved = savedProxies(settings)
+  const byID = new Map(saved.map(p => [p.id, p]))
+  return saved.map(p => ({
     id: p.id,
     name: p.name,
     url: p.members?.length ? '代理组' : address(p.url)?.url ?? '',
     uses: uses.get('@' + p.id) ?? 0,
+    testKey: testKey(p, byID),
   }))
+}
+
+// The gateway's live group health is private. Check actual members instead
+// of using the legacy address copied from the group's first member.
+async function probeSaved(proxy, byID, test) {
+  if (!proxy.members?.length) return test(proxy)
+  const members = [...new Set(proxy.members)].map(id => byID.get(id))
+    .filter(p => p && !p.members?.length && !/^ssh:/i.test(p.url))
+  if (!members.length) return { ok: false, error: '无可测试的成员，请在 Magpie 中测试' }
+  const deadline = Date.now() + 10000
+  let best
+  for (const [index, member] of members.entries()) {
+    const left = deadline - Date.now()
+    if (left <= 0) break
+    const budget = Math.min(left, Math.max(1000, Math.floor(left / (members.length - index))))
+    const result = await test(member, budget)
+    if (!result.ok) continue
+    if (!best || result.ms < best.ms) best = { ...result, member: member.name }
+    if (proxy.mode !== 'latency') break
+  }
+  return best ?? { ok: false, error: '测试时间内没有可连接的成员' }
+}
+
+export function createProbe(store, test = testProxy) {
+  const pending = new Map()
+  return async ({ id, testKey: key }) => {
+    const settings = (await store.read('settings.json')).value
+    const byID = new Map(savedProxies(settings).map(p => [p.id, p]))
+    const proxy = byID.get(id)
+    if (!proxy || key !== testKey(proxy, byID)) throw problem('代理已变更，请刷新列表后重试', 409)
+    if (!proxy.members?.length && /^ssh:/i.test(proxy.url)) throw problem('请在 Magpie 中测试 SSH 代理')
+    // Coalesce the same click across tabs and cap subprocesses across batches.
+    if (pending.has(key)) return pending.get(key)
+    if (pending.size >= 3) throw problem('已有 3 项测试进行中，请稍后重试', 429)
+    const task = probeSaved(proxy, byID, test)
+      .then(result => ({ ...result, at: Math.floor(Date.now() / 1000) }))
+      .finally(() => pending.delete(key))
+    pending.set(key, task)
+    return task
+  }
 }
 
 function parseRow(item, row) {

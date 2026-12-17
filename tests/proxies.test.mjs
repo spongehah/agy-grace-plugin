@@ -20,7 +20,8 @@ test('lists references across accounts and strips secrets, paths, queries and SS
     { id: 'ssh', name: 'SSH', url: 'ssh://login@ssh.example:22', key: 'private-key' },
     { id: 'old', name: 'Old', url: 'https://login:secret@proxy.example:4567/path?token=token#hash' },
   ]
-  assert.deepEqual(listProxies({ proxies }, providers), [
+  const rows = listProxies({ proxies }, providers)
+  assert.deepEqual(rows.map(({testKey, ...row}) => row), [
     { id: 'tokyo', name: 'Tokyo', url: 'http://proxy.example:8080', uses: 2 },
     { id: 'group', name: 'Group', url: '代理组', uses: 1 },
     { id: 'ssh', name: 'SSH', url: 'ssh://ssh.example:22', uses: 0 },

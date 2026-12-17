@@ -49,12 +49,14 @@
           <option value="quota">剩余额度</option><option value="reset">重置时间</option>
           <option value="last">最近使用</option><option value="busy">当前并发</option>
           <option value="calls">请求次数</option><option value="tokens">Token 消耗</option>
+          <option value="cost">用量金额</option>
         </select>
         <button id="direction" aria-label="降序" title="切换升降序">↓</button>
       </div>
       <div id="batch" class="bar" hidden>
         <strong id="selected"></strong>
         <button id="all">选择全部筛选结果</button>
+        <button data-action="refresh">刷新额度</button>
         <button data-action="proxy">设置代理</button>
         <button data-action="on">启用</button>
         <button data-action="off">停用</button>
@@ -69,6 +71,7 @@
               <th>本地用量
                 <select id="period" aria-label="用量时间窗口">
                   <option value="5">5h</option><option value="24" selected>24h</option><option value="168">7d</option>
+                  <option value="720">30d</option><option value="all">全部时间</option>
                 </select>
               </th>
               <th>并发</th><th title="Magpie 首次记录此账号的时间">加入时间</th><th>最近使用</th><th>操作</th>

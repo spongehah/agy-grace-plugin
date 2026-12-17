@@ -1,10 +1,33 @@
 import { createHash } from "node:crypto"
 import { open } from "node:fs/promises"
 import { join } from "node:path"
+import { periods, rollingHours } from "../../core/periods.mjs"
 
 const hour = 3_600_000
-const windows = [5, 24, 168]
-const retention = windows.at(-1) * hour
+const retention = rollingHours.at(-1) * hour
+
+function emptyBucket(hours) {
+  return { hours, calls: 0, success: 0, errors: 0, input: 0, output: 0, cacheRead: 0 }
+}
+
+export function emptyUsage() {
+  return periods.map(emptyBucket)
+}
+
+function add(bucket, row) {
+  bucket.calls += row.calls
+  bucket.success += row.success
+  bucket.errors += row.errors
+  bucket.input += row.input
+  bucket.output += row.output
+  bucket.cacheRead += row.cacheRead
+}
+
+// Once a call leaves the longest rolling window keep only the account totals.
+function archive(state, row) {
+  if (!state.history.has(row.user)) state.history.set(row.user, emptyBucket("all"))
+  add(state.history.get(row.user), row)
+}
 
 function tokens(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : 0
@@ -29,41 +52,51 @@ function record(state, line, clears, now) {
   if (typeof name !== "string" || !name.trim()) return
   const user = name.trim().toLowerCase()
   if (at <= now && at > (state.last.get(user) ?? -Infinity)) state.last.set(user, at)
-  if (at < now - retention) return
 
   // A failed attempt handed to a fallback can still incur token charges.
   const canceled = row.status === 499 && (row.err_type === "agent_canceled" || row.err === "the agent canceled the request")
   const failed = row.status >= 400 || !!row.err
-  state.recent.push({
+  const entry = {
     user, at, calls: row.handed_on ? 0 : 1,
     success: !row.handed_on && !failed ? 1 : 0,
     errors: !row.handed_on && failed && !canceled ? 1 : 0,
     input: tokens(row.in), output: tokens(row.out), cacheRead: tokens(row.cache_read),
-  })
+  }
+  if (at < now - retention) archive(state, entry)
+  else state.recent.push(entry)
 }
 
 function summarize(state, now) {
   const result = new Map()
-  state.recent = state.recent.filter(row => row.at >= now - retention)
-  for (const { user, at } of state.recent) {
+  // With no writes, a new snapshot is needed only when a window boundary passes.
+  let nextChange = Infinity
+  state.recent = state.recent.filter(row => {
+    const { user, at } = row
     if (at <= now && at > (state.last.get(user) ?? -Infinity)) state.last.set(user, at)
-  }
+    if (at >= now - retention) return true
+    archive(state, row)
+    return false
+  })
   for (const [user, last] of state.last) {
-    const usage = windows.map(hours => ({ hours, calls: 0, success: 0, errors: 0, input: 0, output: 0, cacheRead: 0 }))
+    const usage = emptyUsage()
+    if (state.history.has(user)) add(usage.at(-1), state.history.get(user))
     result.set(user, { lastUsed: new Date(last).toISOString(), usage })
   }
   for (const row of state.recent) {
-    if (row.at > now) continue
+    if (row.at > now) {
+      nextChange = Math.min(nextChange, row.at)
+      continue
+    }
     for (const bucket of result.get(row.user).usage) {
-      if (row.at < now - bucket.hours * hour) continue
-      bucket.calls += row.calls
-      bucket.success += row.success
-      bucket.errors += row.errors
-      bucket.input += row.input
-      bucket.output += row.output
-      bucket.cacheRead += row.cacheRead
+      if (bucket.hours !== "all") {
+        const end = row.at + bucket.hours * hour
+        if (end < now) continue
+        nextChange = Math.min(nextChange, end + 1)
+      }
+      add(bucket, row)
     }
   }
+  state.nextChange = nextChange
   return result
 }
 
@@ -116,11 +149,13 @@ export function createUsageReader(directory) {
           state.dev !== dev || state.ino !== ino || size < state.size ||
           (size === state.size && mtimeMs !== state.mtimeMs) ||
           (size > state.size && await checkpoint(file, state.offset) !== state.checkpoint)) {
-        state = { id, filter, dev, ino, offset: 0, last: new Map(), recent: [] }
+        state = { id, filter, dev, ino, offset: 0, last: new Map(), history: new Map(), recent: [] }
       }
-      if (state.size !== size) await appendRows(file, state, size, clears, now)
+      const changed = state.size !== size
+      if (changed) await appendRows(file, state, size, clears, now)
       Object.assign(state, { size, mtimeMs, now })
-      return summarize(state, now)
+      if (changed || now >= state.nextChange) state.summary = summarize(state, now)
+      return state.summary
     } catch (error) {
       state = undefined
       if (error.code === "ENOENT") return new Map()

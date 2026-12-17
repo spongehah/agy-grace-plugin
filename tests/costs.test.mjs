@@ -4,7 +4,7 @@ import { createGateway } from "../core/gateway.mjs"
 
 const provider = "agy-cli-plugin"
 
-test("costs requests each rolling period and exposes only that provider's account totals", async () => {
+test("costs requests rolling and all-time periods and exposes only that provider's account totals", async () => {
   const calls = []
   const gateway = createGateway({
     address: "0.0.0.0:4789",
@@ -26,7 +26,7 @@ test("costs requests each rolling period and exposes only that provider's accoun
       })
     },
   })
-  for (const hours of [5, 24, 168]) {
+  for (const hours of [5, 24, 168, 720, "all"]) {
     const result = await gateway.costs(provider, hours)
     assert.deepEqual(result, new Map([
       ["a@example.com", { cost: 1.75, unpriced: 3 }],
@@ -34,7 +34,8 @@ test("costs requests each rolling period and exposes only that provider's accoun
       ["unknown", { cost: 0, unpriced: 4 }],
     ]))
   }
-  assert.deepEqual(calls, [5, 24, 168].map(hours => ["GET", "http://127.0.0.1:4789/v1/magpie/usage?period=last:" + hours + "h"]))
+  assert.deepEqual(calls, ["last:5h", "last:24h", "last:168h", "last:720h", "all"].map(period =>
+    ["GET", "http://127.0.0.1:4789/v1/magpie/usage?period=" + period]))
 })
 
 test("malformed costs and unpriced counts never overwrite valid account amounts", async () => {
@@ -48,10 +49,10 @@ test("malformed costs and unpriced counts never overwrite valid account amounts"
   assert.deepEqual(await gateway.costs(provider, 24), new Map([["user", { cost: 0.001, unpriced: 1 }]]))
 })
 
-test("unsupported or non-numeric periods are rejected before a gateway request", async () => {
+test("unsupported periods are rejected before a gateway request", async () => {
   let calls = 0
   const gateway = createGateway({ request: async () => { calls++; return Response.json({ accounts: [] }) } })
-  for (const hours of [0, 1, 7, 169, "5", "24h&provider=other", null]) {
+  for (const hours of [0, 1, 7, 169, 721, "5", "720", "ALL", "all&provider=other", "24h&provider=other", null]) {
     await assert.rejects(gateway.costs(provider, hours))
   }
   assert.equal(calls, 0)

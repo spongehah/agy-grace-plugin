@@ -67,6 +67,8 @@ td button,#batch #cancel { border:none; background:none; color:var(--accent); mi
 td button:hover { text-decoration:underline }
 td button.danger { color:var(--bad) }
 td .expand { color:var(--text); padding:0; font-weight:600; min-height:20px; max-width:234px }
+td .copy-name { vertical-align:middle; min-height:24px; color:var(--soft) }
+td .copy-name:hover { color:var(--accent); background:var(--mark) }
 td .expand span, .clip { display:block; overflow:hidden; text-overflow:ellipsis; max-width:185px }
 td .expand::before { content:"▸"; color:var(--soft) }
 td .expand[aria-expanded=true]::before { content:"▾" }
@@ -93,6 +95,7 @@ td .expand[aria-expanded=true]::before { content:"▾" }
 .details { white-space:normal; background:var(--field); padding:16px 24px; overflow-wrap:anywhere }
 .grid { display:grid; grid-template-columns:1fr 1fr; gap:20px; margin-top:10px }
 .details th,.details td { position:static; padding:6px; font-size:12px }
+.details td:last-child small { margin:0; color:inherit }
 .details .pair { justify-content:space-between; flex-wrap:wrap }
 .details p { margin:4px 0 }
 .empty { color:var(--soft); text-align:center; padding:46px 12px; white-space:normal }

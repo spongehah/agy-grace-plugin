@@ -46,11 +46,32 @@ test("gateway totals count final outcomes and include token spend from handed-on
       { hours: 5, calls: 2, success: 1, errors: 1, input: 3, output: 6, cacheRead: 9 },
       { hours: 24, calls: 3, success: 1, errors: 2, input: 4, output: 8, cacheRead: 12 },
       { hours: 168, calls: 4, success: 1, errors: 2, input: 5, output: 10, cacheRead: 15 },
+      { hours: 720, calls: 4, success: 1, errors: 2, input: 5, output: 10, cacheRead: 15 },
+      { hours: "all", calls: 4, success: 1, errors: 2, input: 5, output: 10, cacheRead: 15 },
     ],
   })
   assert.equal(rows.get("old").lastUsed, time(169))
-  assert.equal(rows.get("old").usage[2].calls, 0)
+  assert.deepEqual(rows.get("old").usage.map(bucket => bucket.calls), [0, 0, 0, 1, 1])
   assert.equal(rows.get("b").usage[0].calls, 1)
+})
+
+test("30 days roll off while retained history and late appends count once", async t => {
+  const { path, read } = await fixture(t)
+  const row = async at => (await read(id, {}, at)).get("a@example.com")
+  const calls = async at => (await row(at)).usage.map(bucket => bucket.calls)
+  await writeFile(path, line(721) + line(720) + line(-1))
+  const initial = await row(now)
+  assert.equal(initial.lastUsed, time(720))
+  assert.deepEqual(await calls(now), [0, 0, 0, 1, 2])
+  assert.deepEqual(await calls(now + 1), [0, 0, 0, 0, 2])
+  await appendFile(path, line(200) + line(1000, { in: 20 }) + line(4))
+  assert.deepEqual(await calls(now + 1), [1, 1, 1, 2, 5])
+  const due = await row(now + hour)
+  assert.equal(due.lastUsed, time(-1))
+  assert.deepEqual(await calls(now + hour), [2, 2, 2, 3, 6])
+  assert.equal(due.usage.at(-1).input, 25)
+  assert.deepEqual(await calls(now + 722 * hour), [0, 0, 0, 0, 6])
+  assert.equal(initial.usage.at(-1).calls, 2)
 })
 
 test("only complete lines count, even across UTF-8 boundaries and overlapping refreshes", async t => {
@@ -74,11 +95,14 @@ test("only complete lines count, even across UTF-8 boundaries and overlapping re
 
 test("windows expire without appends and respect model and global clear markers", async t => {
   const { path, read } = await fixture(t)
-  await writeFile(path, line(5) + line(6, { model: "model-b" }) + line(4, { provider: "agy-cli" }))
+  await writeFile(path, line(5) + line(6, { model: "model-b" }) + line(4, { provider: "agy-cli" }) +
+    line(900) + line(901, { model: "model-b" }))
   assert.equal((await read(id, {}, now)).get("a@example.com").usage[0].calls, 1)
   assert.equal((await read(id, {}, now + 1)).get("a@example.com").usage[0].calls, 0)
   const settings = { usageCleared: [{ provider: id, model: "model-a", at: now - 5 * hour }] }
-  assert.equal((await read(id, settings, now + 1)).get("a@example.com").lastUsed, time(6))
+  const afterClear = (await read(id, settings, now + 1)).get("a@example.com")
+  assert.equal(afterClear.lastUsed, time(6))
+  assert.deepEqual(afterClear.usage.map(bucket => bucket.calls), [0, 1, 1, 1, 2])
   settings.usageCleared.push({ at: now })
   assert.equal((await read(id, settings, now + 1)).size, 0)
   assert.equal((await read("agy-cli", {}, now)).get("a@example.com").lastUsed, time(4))

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { constants, lstat, mkdir, open, rename, unlink } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { periods } from "./periods.mjs"
 
 export const problem = (message, status = 400) => Object.assign(new Error(message), { status })
 const validKey = key => /^[!-~]{1,4095}$/.test(key)
@@ -95,8 +96,9 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
     // Most log entries have no price. Use Magpie's effective price including
     // its cache, model and provider rates, and discard unrelated usage data.
     async costs(id, hours) {
-      if (![5, 24, 168].includes(hours)) throw problem("不支持的用量窗口")
-      const summary = await call("usage?period=last:" + hours + "h")
+      if (!periods.includes(hours)) throw problem("不支持的用量窗口")
+      const period = hours === "all" ? "all" : "last:" + hours + "h"
+      const summary = await call("usage?period=" + period)
       if (!Array.isArray(summary?.accounts)) throw problem("网关金额暂不可用", 502)
       const totals = new Map()
       for (const row of summary.accounts) {
@@ -123,7 +125,10 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
     },
     async refresh(id, user) {
       if (!user || !id) throw problem("请选择一个账号")
-      await call("quotas/refresh?" + new URLSearchParams({ provider: id, user }), {})
+      // A refresh returns all visible cards, including unrelated failures.
+      const result = await call("quotas/refresh?" + new URLSearchParams({ provider: id, user }), {})
+      const card = result?.data?.find(c => c.provider === id && c.user?.trim().toLowerCase() === user.trim().toLowerCase())
+      return { failed: !!(card?.error || card?.readError) }
     },
   }
 }

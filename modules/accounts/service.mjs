@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto"
 import { problem } from "../../core/gateway.mjs"
 import { accountStatus } from "./status.mjs"
-import { createUsageReader } from "./usage.mjs"
+import { periods } from "../../core/periods.mjs"
+import { createUsageReader, emptyUsage } from "./usage.mjs"
 import { listProxies, previewImport, applyImport } from "../proxies/service.mjs"
 
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex")
@@ -110,8 +111,7 @@ export function createManager(store, gateway, directory) {
   }
 
   function readings(totals, key) {
-    const empty = [5, 24, 168].map(hours => ({ hours, calls: 0, success: 0, errors: 0, input: 0, output: 0, cacheRead: 0 }))
-    return totals?.get(key) ?? { lastUsed: null, usage: totals ? empty : [] }
+    return totals?.get(key) ?? { lastUsed: null, usage: totals ? emptyUsage() : [] }
   }
 
   async function stats() {
@@ -154,11 +154,10 @@ export function createManager(store, gateway, directory) {
     return { revision, accounts: items, proxies, admin: !!live, warnings }
   }
 
-  // A rolling summary scans the log. Share that work between open tabs and
-  // only request the window currently displayed in the usage column.
+  // Share each summary between the list, expanded rows and other open tabs.
   const prices = new Map()
   async function costs(hours) {
-    if (![5, 24, 168].includes(hours)) throw problem("不支持的用量窗口")
+    if (!periods.includes(hours)) throw problem("不支持的用量窗口")
     if (!current?.rows.length) return { costs: {} }
     const { id, rows } = current
     let entry = prices.get(hours)
@@ -251,11 +250,24 @@ export function createManager(store, gateway, directory) {
     }, snap.dependencies)
   }
 
+  async function quotaReading(provider, key) {
+    const [quotas, misses] = await Promise.all([store.read("quotas.json"), store.read("quota-misses.json")])
+    const entry = quotas.value?.[provider + "/" + key]
+    const miss = misses.value?.[provider + "|" + key]?.at(-1)
+    return { at: entry?.quota?.windows?.length ? Date.parse(entry.at) || 0 : 0,
+      failure: miss?.why ? digest([miss.to, miss.why]) : null }
+  }
+
   async function refresh({ id }) {
     const snap = await snapshot()
     const [login] = selected(snap, [id])
-    await gateway.refresh(snap.provider.id, login.user)
-    return { ok: true }
+    // A rate-limited request can return HTTP 200 without a fresh reading.
+    const before = await quotaReading(snap.provider.id, login.key)
+    const result = await gateway.refresh(snap.provider.id, login.user)
+    const after = await quotaReading(snap.provider.id, login.key)
+    const failed = result?.failed || (after.failure && after.failure !== before.failure)
+    const outcome = after.at > before.at ? "updated" : failed ? "failed" : "unchanged"
+    return { ok: outcome !== "failed", outcome }
   }
 
   return { state, lanes, costs, usage: stats, refresh, admin: ({ key }) => gateway.configure(key),

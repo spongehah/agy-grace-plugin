@@ -37,7 +37,11 @@ export function handler(manager, session, port) {
       const op = path.match(/^\/api\/([a-z]+)$/)?.[1]
       if (req.method === "GET" && op === "capabilities") return json({ admin: typeof manager.admin === "function" })
       if (!routes.has(req.method + " " + op)) throw problem("接口不存在", 404)
-      let body = op === "costs" ? Number(url.searchParams.get("hours")) : undefined
+      let body
+      if (op === "costs") {
+        const hours = url.searchParams.get("hours")
+        body = hours === "all" ? hours : Number(hours)
+      }
       if (req.method === "POST") {
         if (req.headers.get("content-type")?.split(";")[0] !== "application/json") throw problem("仅支持 JSON")
         try { body = await req.json() } catch { throw problem("JSON 格式错误") }

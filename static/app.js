@@ -37,6 +37,30 @@ function notify(text) {
   $("message").hidden = false
   toastTimer = setTimeout(() => { $("message").hidden = true }, 5200)
 }
+
+// The service frame has an opaque origin. Let Magpie Web copy on this click.
+let copyRequest = 0
+function copyName(text) {
+  const id = "grace-copy-" + ++copyRequest
+  const timer = setTimeout(() => finish(false), 4000)
+  function finish(ok) {
+    clearTimeout(timer)
+    window.removeEventListener("message", receive)
+    if (ok) notify("已复制账号名称")
+    else if (modal.open || id !== "grace-copy-" + copyRequest) return
+    else {
+      dialog("请手动复制账号名称", '<input id="manualCopy" readonly value="'+esc(text)+'">', "", null)
+      $("manualCopy").select()
+    }
+  }
+  function receive(event) {
+    const data = event.data
+    if (event.source !== parent || event.origin !== location.origin || data?.magpie !== 1 || data.id !== id) return
+    finish(data.result?.ok === true)
+  }
+  window.addEventListener("message", receive)
+  parent.postMessage({ magpie: 1, id, method: "text.copy", params: { text } }, location.origin)
+}
 function ago(value) {
   if (!value) return "—"
   const age = Math.max(0, Date.now() - Date.parse(value))
@@ -86,7 +110,7 @@ function windowsOf(account) {
 function current(w) {
   return !w.stale && w.used != null && !(w.resetsAt && Date.parse(w.resetsAt) <= Date.now())
 }
-const usageOf = a => a.usage.find(u => u.hours === Number($("period").value))
+const usageOf = a => a.usage.find(u => String(u.hours) === $("period").value)
 function order(a, key) {
   const u = usageOf(a)
   switch (key) {
@@ -97,6 +121,7 @@ function order(a, key) {
     case "busy": return lanes ? lanes[a.id]?.busy || 0 : null
     case "calls": return u?.calls
     case "tokens": return u ? u.input+u.output : null
+    case "cost": return u && costOf(a.id, u)
   }
 }
 function matchesStatus(a) {
@@ -154,9 +179,10 @@ function details(a) {
     return '<hr><div class="pair"><strong>'+esc([w.pool,w.model,w.name].filter(Boolean).join(" · "))+'</strong>'+meter(w)+'</div>'+end+
       (current(w) ? "剩余 "+(100-w.used).toFixed(1)+"%" : esc(w.display || "暂无有效读数"))
   }).join("")
-  const stats = a.usage.map(u => '<tr><td>'+hours(u.hours)+'</td>'+
+  const stats = a.usage.map(u => '<tr><td>'+(u.hours === "all" ? "全部时间" : u.hours === 24 ? "24h" : hours(u.hours))+'</td>'+
     [u.calls,u.success,u.errors].map(v => '<td>'+number(v)+'</td>').join("")+
-    [u.input,u.output,u.input+u.output,u.cacheRead].map(tokenCell).join("")+'</tr>').join("")
+    [u.input,u.output,u.input+u.output,u.cacheRead].map(tokenCell).join("")+
+    '<td>'+costLabel(a.id,u)+'</td></tr>').join("")
   const units = '<label>Token 单位 <select class="token-unit">'+tokenUnits.map(([v,label]) =>
     '<option value="'+v+'" '+(v===tokenUnit?"selected":"")+'>'+label+'</option>').join("")+'</select></label>'
   return '<tr><td class="details" colspan="10"><strong>'+esc(a.user)+'</strong> · '+esc(a.plan || "未知套餐")+
@@ -164,39 +190,56 @@ function details(a) {
     '<p>账号默认代理 · '+esc([a.proxy.name,a.proxy.url,a.proxy.source].filter(Boolean).join(" · "))+'</p>'+
     a.tags.map(t => '<p>'+tag(t)+' '+esc([t.model,t.detail,t.until && "至 "+date(t.until)].filter(Boolean).join(" · "))+'</p>').join("")+
     '<div class="grid"><div><strong>官方额度</strong> · 更新于 '+date(a.asOf)+(ws || "<p>尚无额度窗口</p>")+'</div>'+
-    '<div><div class="pair"><strong>本地网关用量</strong>'+units+'</div><table><tr><th>窗口</th><th>请求</th><th>成功</th><th>失败</th><th>输入</th><th>输出</th><th>总 Token</th><th>缓存读取</th></tr>'+stats+'</table></div></div></td></tr>'
+    '<div><div class="pair"><strong>本地网关用量</strong>'+units+'</div><table><tr><th>窗口</th><th>请求</th><th>成功</th><th>失败</th><th>输入</th><th>输出</th><th>总 Token</th><th>缓存读取</th><th>用量金额</th></tr>'+stats+'</table></div></div></td></tr>'
 }
 $("rows").addEventListener("change", event => {
   if (!event.target.matches(".token-unit")) return
   tokenUnit = event.target.value
   draw()
 })
-let costSnapshot, costRequest = 0
-async function readCosts() {
-  if (proxyPage || !state.accounts.length) return
-  const hours = Number($("period").value), request = ++costRequest
-  const result = await api("costs?hours="+hours).catch(() => null)
-  if (request !== costRequest) return
-  costSnapshot = { hours, ...result }
-  if (!proxyPage) draw()
+// Every response covers all accounts. Load extra periods only for visible
+// details, limiting concurrent gateway scans and keeping slow replies separate.
+const prices = new Map(), fetching = new Set()
+function readCosts(rows) {
+  if (proxyPage || !rows.length || document.hidden) return
+  const wanted = new Set([$("period").value])
+  if (rows.some(a => openRows.has(a.id))) {
+    for (const option of $("period").options) wanted.add(option.value)
+  }
+  for (const period of wanted) {
+    if (fetching.size >= 2) break
+    if (fetching.has(period) || Date.now() - (prices.get(period)?.requested ?? 0) < 30000) continue
+    const requested = Date.now()
+    fetching.add(period)
+    api("costs?hours="+period).catch(() => null).then(result => {
+      fetching.delete(period)
+      prices.set(period, { requested, ...result })
+      if (!proxyPage) draw()
+    })
+  }
+}
+function costOf(id, usage) {
+  const costs = prices.get(String(usage.hours))?.costs
+  const row = costs?.[id]
+  if (!row) return costs && !usage.calls && !usage.input && !usage.output ? 0 : null
+  return row.unpriced && row.cost === 0 ? null : row.cost
 }
 function costLabel(id, usage) {
-  if (costSnapshot?.hours !== usage.hours) return '<small>金额读取中…</small>'
-  const row = costSnapshot.costs?.[id]
-  if (!row) {
-    if (costSnapshot.costs && !usage.calls && !usage.input && !usage.output) return '<small>金额 $0.00</small>'
-    return '<small>金额暂不可用</small>'
-  }
-  if (row.unpriced && row.cost === 0) return '<small>暂无定价</small>'
-  const value = row.cost > 0 && row.cost < 0.001 ? "&lt;$0.001" : "$"+row.cost.toFixed(row.cost > 0 && row.cost < 1 ? 3 : 2)
-  const note = row.unpriced ? " · "+number(row.unpriced)+" 条记录未定价" : ""
-  return '<small title="Magpie 网关估算（美元） · '+date(costSnapshot.at)+note+'">估算 '+value+(row.unpriced ? "（部分）" : "")+'</small>'
+  const snapshot = prices.get(String(usage.hours))
+  if (!snapshot) return '<small>金额读取中…</small>'
+  const unpriced = snapshot.costs?.[id]?.unpriced
+  const cost = costOf(id, usage)
+  if (cost == null) return unpriced ? '<small>暂无定价</small>' : '<small>金额暂不可用</small>'
+  const value = cost > 0 && cost < 0.001 ? "&lt;$0.001" : "$"+cost.toFixed(cost > 0 && cost < 1 ? 3 : 2)
+  const note = unpriced ? " · "+number(unpriced)+" 条记录未定价" : ""
+  return '<small title="Magpie 网关估算（美元） · '+date(snapshot.at)+note+'">估算 '+value+(unpriced ? "（部分）" : "")+'</small>'
 }
 function accountRow(a) {
   const id = esc(a.id), checked = selected.has(a.id), open = openRows.has(a.id), u = usageOf(a)
   const joined = a.joinedAt ? new Date(a.joinedAt) : null
   return '<tr data-id="'+id+'" class="'+(checked?"checked":"")+'"><td><input type="checkbox" aria-label="选择 '+esc(a.user)+'" '+(checked?"checked":"")+'></td>'+
     '<td><button class="expand" data-action="expand" aria-expanded="'+open+'"><span title="'+esc(a.user)+'">'+esc(a.name || a.user)+'</span></button>'+
+    '<button class="copy-name" data-action="copy" title="复制账号名称" aria-label="复制账号名称"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/></svg></button>'+
     (a.name && a.name!==a.user ? '<small class="clip">'+esc(a.user)+'</small>' : "")+'<small>'+esc(a.plan || "—")+'</small></td>'+
     '<td><div class="tags">'+a.tags.map(tag).join("")+'</div></td><td><span class="clip">'+esc(a.proxy.name)+'</span><small class="clip" title="'+esc(a.proxy.url)+'">'+esc(a.proxy.url || a.proxy.source)+'</small></td>'+
     '<td>'+quota(a)+'</td><td>'+(u ? number(u.calls)+" 次 · "+number(u.errors)+' 失败<small>'+countWords(u.input+u.output)+' Token</small>'+costLabel(a.id,u) : "—")+'</td>'+
@@ -253,6 +296,7 @@ function draw(reset = false) {
   drawLanes()
   scroll.scrollTop = reset ? 0 : top
   scroll.scrollLeft = left
+  readCosts(rows)
 }
 
 function warnings() {
@@ -271,7 +315,6 @@ async function reload() {
     lastRead = new Date().toLocaleTimeString("zh-CN",{hour12:false})
     $("updated").textContent = "更新于 "+lastRead
     draw()
-    readCosts()
     poll()
   } catch (e) { readError = e.message; if (!lastRead) draw() }
   finally {
@@ -339,7 +382,7 @@ function navigate(proxies) {
   $("note").textContent = proxies ? "命名代理由 Magpie 共用。导入更新名称后，已有绑定继续使用相同的代理 ID。" :
     "在账号行空白处上下拖动可批量勾选，从已选行拖动可取消勾选。点击账号查看明细，行内刷新会向 agy 请求该账号的额度。"
   resetFilters()
-  if (!proxies && lastRead) { readCosts(); poll() }
+  if (!proxies && lastRead) poll()
 }
 
 // Every edit owns the revision that was on screen when it was opened.
@@ -389,7 +432,11 @@ function edit(action, accounts) {
   const ids = accounts.map(a => a.id)
   if (!ids.length) return
   const preview = '<div class="preview">'+accounts.map(a => '<div class="line"><b>'+esc(a.user)+'</b><span>'+esc(a.proxy.name)+'</span><span>'+(a.on?"已启用":"已停用")+'</span></div>').join("")+'</div>'
-  if (action==="proxy") {
+  if (action==="refresh") {
+    dialog("批量刷新额度 · "+ids.length+" 项", preview+
+      "<p>按上述顺序逐个读取所选账号的所有官方额度窗口。近期已刷新过的账号可能沿用缓存。</p>",
+      "开始刷新", () => refreshBatch(accounts))
+  } else if (action==="proxy") {
     dialog("设置账号默认代理 · "+ids.length+" 项", preview+
       '<input id="find" placeholder="查找代理名称或地址" aria-label="查找代理"><select id="pick" aria-label="选择代理"></select>'+
       '<input id="custom" type="password" autocomplete="new-password" placeholder="自定义代理 URL" hidden>'+
@@ -422,12 +469,56 @@ function edit(action, accounts) {
     })
   }
 }
-async function refresh(a) {
+const refreshLabels = { updated:"已更新", unchanged:"未取得新读数", failed:"读取失败" }
+async function refreshOne(a) {
   refreshing.add(a.id)
+  try {
+    const result = await api("refresh",{id:a.id})
+    return result.outcome || "unchanged"
+  } finally { refreshing.delete(a.id) }
+}
+async function refresh(a) {
+  const task = refreshOne(a)
   draw()
-  try { await api("refresh",{id:a.id}); notify("已请求更新 "+a.user+" 的额度") }
+  try { notify(a.user+" · "+refreshLabels[await task]) }
   catch (e) { notify(e.message) }
-  finally { refreshing.delete(a.id); await reload(); draw() }
+  finally { await reload(); draw() }
+}
+
+// Separate requests let the user stop between accounts without cancelling an in-flight read.
+async function refreshBatch(accounts) {
+  let stopped = false
+  const counts = { updated:0, unchanged:0, failed:0 }
+  $("commit").hidden = true
+  $("body").innerHTML = '<p id="progress"></p><div class="preview" id="results"></div><button id="stopRefresh">当前账号完成后停止</button>'
+  $("stopRefresh").onclick = () => {
+    stopped = true
+    $("stopRefresh").disabled = true
+    $("stopRefresh").textContent = "正在等待当前账号完成…"
+  }
+  const results = $("results")
+  for (const [index, a] of accounts.entries()) {
+    if (stopped) break
+    $("progress").textContent = "正在刷新 "+(index+1)+" / "+accounts.length+" · "+a.user
+    let outcome = "unchanged", reason = ""
+    if (refreshing.has(a.id)) reason = "正在单独刷新"
+    else {
+      try { outcome = await refreshOne(a) }
+      catch (e) { outcome = "failed"; reason = e.message }
+    }
+    counts[outcome]++
+    const line = document.createElement("p")
+    line.textContent = a.user+" · "+refreshLabels[outcome]+(reason ? " · "+reason : "")
+    results.append(line)
+    results.scrollTop = results.scrollHeight
+    if (outcome === "updated") selected.delete(a.id)
+  }
+  const left = accounts.length - counts.updated - counts.unchanged - counts.failed
+  $("title").textContent = left ? "已停止刷新" : "刷新完成"
+  $("progress").textContent = "已更新 "+counts.updated+" · 未取得新读数 "+counts.unchanged+" · 失败 "+counts.failed+(left ? " · 未执行 "+left : "")
+  $("stopRefresh").remove()
+  $("close").textContent = "关闭"
+  reload()
 }
 
 // Send only the proxy fields. Exported proxy_key can contain credentials.
@@ -484,7 +575,6 @@ $("clear").onclick = resetFilters
 $("query").oninput = () => { selected.clear(); draw(true) }
 for (const id of ["status","proxy","plan","pool","size","period","sort"]) $(id).onchange = () => {
   if (["status","proxy","plan","pool"].includes(id)) selected.clear()
-  if (id === "period") readCosts()
   $("direction").disabled = !$("sort").value
   draw(true)
 }
@@ -508,6 +598,7 @@ $("rows").onclick = event => {
   const id = button.closest("tr").dataset.id, action = button.dataset.action
   const account = state.accounts.find(a => a.id===id)
   if (!account) return
+  if (action==="copy") return copyName(account.name || account.user)
   if (action==="expand") {
     if (openRows.has(id)) openRows.delete(id)
     else openRows.add(id)

@@ -52,14 +52,16 @@ for (const size of [10, 100, 500]) test("redacted snapshot with " + size + " acc
   assert.doesNotMatch(JSON.stringify(state), /hidden|orphan|plugin:agy/)
   assert.equal((await manager.lanes()).lanes["0"].waiting, 2)
   assert.deepEqual(Object.keys((await manager.lanes()).lanes), ["0"])
-  assert.equal((await manager.usage()).stats["0"].usage.length, 3)
+  assert.deepEqual(a.usage.map(row => row.hours), [5, 24, 168, 720, "all"])
+  assert.deepEqual((await manager.usage()).stats["0"].usage, a.usage)
 }, size))
 
 test("usage costs are scoped to visible accounts and share one query per window", () => fixture(async ({ manager, gateway }) => {
   const calls = []
   gateway.costs = async (id, hours) => {
     calls.push([id, hours])
-    return new Map([["a@x", { cost: hours / 10, unpriced: 1 }], ["hidden", { cost: 99, unpriced: 0 }]])
+    const cost = hours === "all" ? 80 : hours / 10
+    return new Map([["a@x", { cost, unpriced: 1 }], ["hidden", { cost: 99, unpriced: 0 }]])
   }
   await manager.state()
   const [a, b] = await Promise.all([manager.costs(24), manager.costs(24)])
@@ -67,8 +69,19 @@ test("usage costs are scoped to visible accounts and share one query per window"
   assert.deepEqual(Object.keys(a.costs), ["0"])
   assert.deepEqual(a.costs["0"], { cost: 2.4, unpriced: 1 })
   assert.equal((await manager.costs(5)).costs["0"].cost, 0.5)
+  const key = "f".repeat(64)
+  const serve = handler(manager, key, 3487)
+  const get = hours => serve(new Request("http://127.0.0.1:3487/api/costs?hours=" + hours, {
+    headers: { host: "127.0.0.1:3487", "X-Grace-Session": key },
+  }))
+  for (const [hours, cost] of [[720, 72], ["all", 80], [720, 72], ["all", 80]]) {
+    const response = await get(hours)
+    assert.equal(response.status, 200)
+    assert.deepEqual((await response.json()).costs, { 0: { cost, unpriced: 1 } })
+  }
+  assert.equal((await get("allh")).status, 400)
   await assert.rejects(manager.costs(1), { status: 400 })
-  assert.deepEqual(calls, [["agy-cli", 24], ["agy-cli", 5]])
+  assert.deepEqual(calls, [["agy-cli", 24], ["agy-cli", 5], ["agy-cli", 720], ["agy-cli", "all"]])
 }))
 
 test("account joinedAt normalizes login seen without changing Magpie's primary account", () => fixture(async ({ manager, load, save }) => {
@@ -147,6 +160,36 @@ test("account operations are scoped and keep the last active login", () => fixtu
   await manager.refresh({ id: "1" })
   await manager.toggle({ revision, ids: ["0"], on: false })
   assert.deepEqual(calls, [["agy-cli", "B@x"], ["agy-cli", "A@x", false]])
+}))
+
+test("quota refresh reports only the selected account's newer reading", () => fixture(async ({ manager, gateway, save }) => {
+  const reading = at => ({ at, quota: { windows: [{ name: "5 hours", used: 0 }] } })
+  const old = reading("2026-12-17T09:00:00Z")
+  const newer = reading("2026-12-17T09:01:00Z")
+  const quotas = { "agy-cli/a@x": old, "agy-cli/b@x": old }
+  await save("quotas", quotas)
+
+  gateway.refresh = async (provider, user) => {
+    assert.deepEqual([provider, user], ["agy-cli", "A@x"])
+    quotas["agy-cli/b@x"] = newer
+    await save("quotas", quotas)
+    return { failed: false }
+  }
+  assert.equal((await manager.refresh({ id: "0" })).outcome, "unchanged")
+  gateway.refresh = async () => {
+    quotas["agy-cli/a@x"] = newer
+    await save("quotas", quotas)
+    return { failed: false }
+  }
+  assert.equal((await manager.refresh({ id: "0" })).outcome, "updated")
+  assert.equal((await manager.refresh({ id: "0" })).outcome, "unchanged")
+  gateway.refresh = async () => {
+    await save("quota-misses", { "agy-cli|a@x": [{ to: "2026-12-17T09:03:00Z", why: "private" }] })
+  }
+  assert.deepEqual(await manager.refresh({ id: "0" }), { ok: false, outcome: "failed" })
+  assert.equal((await manager.refresh({ id: "0" })).outcome, "unchanged")
+  gateway.refresh = async () => ({ failed: true })
+  assert.equal((await manager.refresh({ id: "1" })).outcome, "failed")
 }))
 
 test("only a paired frame can call explicit service routes", async () => {

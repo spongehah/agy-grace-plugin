@@ -1,6 +1,6 @@
 {
   "name": "agy-grace-plugin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Linux Magpie Web tools for agy-cli accounts, quota windows, usage and named proxies",
   "type": "module",
   "main": "./index.mjs",

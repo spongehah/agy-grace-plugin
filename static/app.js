@@ -7,6 +7,15 @@ const number = value => Number.isFinite(value) ? value.toLocaleString("zh-CN") :
 const date = value => value ? new Date(value).toLocaleString("zh-CN", {hour12:false}) : "—"
 const lower = value => String(value ?? "").toLowerCase()
 const countWords = n => n >= 1e6 ? (n/1e6).toFixed(2)+"M" : n >= 1e3 ? (n/1e3).toFixed(1)+"K" : number(n)
+let tokenUnit = "auto"
+const tokenUnits = [["auto","自动"], ["1","Token"], ["1000","K Token"], ["1000000","M Token"]]
+function tokenCell(n) {
+  if (!Number.isFinite(n)) return "<td>—</td>"
+  const scale = tokenUnit === "auto" ? (n >= 1e6 ? 1e6 : n >= 1e3 ? 1e3 : 1) : Number(tokenUnit)
+  const amount = n > 0 && n / scale < 0.01 ? "&lt;0.01" : (n / scale).toLocaleString("zh-CN", {maximumFractionDigits:2})
+  const suffix = scale === 1e6 ? "M" : scale === 1e3 ? "K" : ""
+  return '<td title="'+number(n)+' Token">'+amount+suffix+'</td>'
+}
 const selected = new Set(), openRows = new Set(), refreshing = new Set()
 let state = {accounts:[], proxies:[], warnings:[]}, lanes, filtered = [], proxyPage = false, page = 1
 let metric = "", descending = true, loading = false, pending = false, toastTimer, lastRead = "", readError = ""
@@ -126,7 +135,10 @@ function quota(a) {
     if (!groups.has(key)) groups.set(key,[])
     groups.get(key).push(w)
   }
-  return [...groups].map(([name,ws]) => '<small class="clip">'+esc(name)+'</small><div class="windows">'+ws.map(meter).join("")+'</div>').join("") || "—"
+  const meters = [...groups].map(([name,ws]) => '<small class="clip">'+esc(name)+'</small><div class="windows">'+ws.map(meter).join("")+'</div>').join("")
+  // The timestamp belongs to the last successful account reading, not this page load.
+  const stamp = a.asOf ? '<time datetime="'+esc(a.asOf)+'" title="最后成功读取于 '+date(a.asOf)+'">更新于 '+ago(a.asOf)+'</time>' : '<small>尚未更新</small>'
+  return meters + stamp
 }
 function tag(t) {
   const text = [t.detail,t.model,t.until && "至 "+date(t.until)].filter(Boolean).join(" · ")
@@ -140,14 +152,22 @@ function details(a) {
       (current(w) ? "剩余 "+(100-w.used).toFixed(1)+"%" : esc(w.display || "暂无有效读数"))
   }).join("")
   const stats = a.usage.map(u => '<tr><td>'+hours(u.hours)+'</td>'+
-    [u.calls,u.success,u.errors,u.input,u.output,u.input+u.output,u.cacheRead].map(v => '<td>'+number(v)+'</td>').join("")+'</tr>').join("")
+    [u.calls,u.success,u.errors].map(v => '<td>'+number(v)+'</td>').join("")+
+    [u.input,u.output,u.input+u.output,u.cacheRead].map(tokenCell).join("")+'</tr>').join("")
+  const units = '<label>Token 单位 <select class="token-unit">'+tokenUnits.map(([v,label]) =>
+    '<option value="'+v+'" '+(v===tokenUnit?"selected":"")+'>'+label+'</option>').join("")+'</select></label>'
   return '<tr><td class="details" colspan="9"><strong>'+esc(a.user)+'</strong> · '+esc(a.plan || "未知套餐")+
     (a.until ? " · 套餐到期 "+date(a.until) : "")+" · 最近使用 "+date(a.lastUsed)+
     '<p>账号默认代理 · '+esc([a.proxy.name,a.proxy.url,a.proxy.source].filter(Boolean).join(" · "))+'</p>'+
     a.tags.map(t => '<p>'+tag(t)+' '+esc([t.model,t.detail,t.until && "至 "+date(t.until)].filter(Boolean).join(" · "))+'</p>').join("")+
     '<div class="grid"><div><strong>官方额度</strong> · 更新于 '+date(a.asOf)+(ws || "<p>尚无额度窗口</p>")+'</div>'+
-    '<div><strong>本地网关用量</strong><table><tr><th>窗口</th><th>请求</th><th>成功</th><th>失败</th><th>输入</th><th>输出</th><th>总 Token</th><th>缓存读取</th></tr>'+stats+'</table></div></div></td></tr>'
+    '<div><div class="pair"><strong>本地网关用量</strong>'+units+'</div><table><tr><th>窗口</th><th>请求</th><th>成功</th><th>失败</th><th>输入</th><th>输出</th><th>总 Token</th><th>缓存读取</th></tr>'+stats+'</table></div></div></td></tr>'
 }
+$("rows").addEventListener("change", event => {
+  if (!event.target.matches(".token-unit")) return
+  tokenUnit = event.target.value
+  draw()
+})
 function accountRow(a) {
   const id = esc(a.id), checked = selected.has(a.id), open = openRows.has(a.id), u = usageOf(a)
   return '<tr data-id="'+id+'" class="'+(checked?"checked":"")+'"><td><input type="checkbox" aria-label="选择 '+esc(a.user)+'" '+(checked?"checked":"")+'></td>'+
@@ -171,18 +191,21 @@ function drawLanes() {
     cell.innerHTML = (lanes ? number(lane?.busy ?? 0) : "—")+" / "+(limit===0 ? "∞" : number(limit))+(lane?.waiting ? "<small>排队 "+number(lane.waiting)+"</small>" : "")
   }
 }
+let dragging = false
 function drawSelection() {
   const visible = [...$("rows").querySelectorAll("tr[data-id]")]
   const n = visible.filter(row => selected.has(row.dataset.id)).length
   $("check").disabled = !visible.length
   $("check").checked = n > 0 && n === visible.length
   $("check").indeterminate = n > 0 && n < visible.length
-  $("batch").hidden = !selected.size || proxyPage
+  // Keep the table under the pointer while starting or clearing a selection.
+  if (!dragging) $("batch").hidden = !selected.size || proxyPage
   $("selected").textContent = "已选 "+selected.size+" 项"
   $("all").textContent = "选择全部筛选结果（"+filtered.length+"）"
   for (const action of ["on","off"]) $("batch").querySelector('[data-action="'+action+'"]').disabled = !state.admin
 }
 function draw(reset = false) {
+  if (dragging) return
   if (reset) page = 1
   filtered = filterRows()
   const size = Number($("size").value), pages = Math.ceil(filtered.length / size) || 1
@@ -280,7 +303,7 @@ function navigate(proxies) {
   $("upload").hidden = $("proxyHead").hidden = !proxies
   $("query").placeholder = proxies ? "搜索代理名称或地址" : "搜索邮箱、别名、代理名称或地址"
   $("note").textContent = proxies ? "命名代理由 Magpie 共用。导入更新名称后，已有绑定继续使用相同的代理 ID。" :
-    "点击账号查看全部窗口及本地用量。列表刷新只读取已有数据，行内刷新会向 agy 请求该账号的额度。"
+    "在账号行空白处上下拖动可批量勾选，从已选行拖动可取消勾选。点击账号查看明细，行内刷新会向 agy 请求该账号的额度。"
   resetFilters()
   if (!proxies && lastRead) poll()
 }
@@ -306,6 +329,24 @@ function dialog(title, html, label, submit) {
 modal.oncancel = e => { if ($("close").disabled) e.preventDefault() }
 $("close").onclick = () => modal.close()
 modal.onclose = () => { $("commit").onclick = null; $("body").replaceChildren() }
+$("adminKey").onclick = () => {
+  const note = state.admin ? "管理接口已连接。验证成功后将替换原密钥。" : "请输入具有本机管理权限的网关密钥。"
+  dialog("配置 Admin 密钥", '<p>'+note+'</p>'+
+    '<p>在 Magpie「网关 → 网关密钥」创建专用密钥，选择「⋯ → 高级 → 管理 API → 仅限本机」。</p>'+
+    '<label>Admin 密钥<input id="candidate" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴密钥，不含 Bearer 前缀"></label>'+
+    '<small>密钥保存在服务器的私有文件中，不会回显。远程配置请使用 HTTPS。</small>',
+    "验证并保存", async () => {
+      const input = $("candidate")
+      const key = input.value.trim()
+      input.value = ""
+      if (!key) throw new Error("请输入管理密钥")
+      await api("admin", { key })
+      modal.close()
+      notify("管理密钥已验证并保存")
+      await reload()
+    })
+  $("candidate").focus()
+}
 function edit(action, accounts) {
   const {revision,proxies} = state
   const ids = accounts.map(a => a.id)
@@ -438,12 +479,85 @@ $("rows").onclick = event => {
   } else if (action==="refresh") refresh(account)
   else edit(action,[account])
 }
-$("rows").onchange = event => {
-  const row = event.target.closest("tr")
-  if (event.target.checked) selected.add(row.dataset.id)
+function selectRow(row, checked) {
+  if (checked) selected.add(row.dataset.id)
   else selected.delete(row.dataset.id)
-  row.classList.toggle("checked",event.target.checked)
+  row.querySelector("input").checked = checked
+  row.classList.toggle("checked",checked)
+}
+$("rows").onchange = event => {
+  if (!event.target.matches('tr[data-id] input[type="checkbox"]')) return
+  selectRow(event.target.closest("tr"), event.target.checked)
   drawSelection()
+}
+
+// Swipe a contiguous range of the current page. Leave text and actions alone.
+$("rows").onpointerdown = event => {
+  if (event.pointerType !== "mouse" || event.button !== 0 || proxyPage) return
+  const body = $("rows"), target = event.target, row = target.closest("tr[data-id]")
+  if (!row || !target.matches('td, input[type="checkbox"]')) return
+  if (target.tagName === "TD") {
+    const range = document.createRange()
+    for (const child of target.childNodes) {
+      if (child.nodeType !== Node.TEXT_NODE) continue
+      range.selectNodeContents(child)
+      if ([...range.getClientRects()].some(r => event.clientX >= r.left && event.clientX <= r.right && event.clientY >= r.top && event.clientY <= r.bottom)) return
+    }
+  }
+  const scroller = body.closest(".scroll"), rows = [...body.querySelectorAll("tr[data-id]")]
+  const before = new Set(selected), start = rows.indexOf(row), check = !before.has(row.dataset.id)
+  const events = new AbortController(), options = {signal:events.signal}
+  let y = event.clientY, last = -1, frame
+
+  function paint() {
+    const top = $("head").getBoundingClientRect().bottom, bottom = Math.min(innerHeight,scroller.getBoundingClientRect().bottom)
+    const point = Math.max(top, Math.min(bottom-1, y))
+    let end = rows.findIndex(r => r.getBoundingClientRect().bottom > point)
+    if (end < 0) end = rows.length-1
+    if (end === last) return
+    last = end
+    rows.forEach((r,i) => {
+      const inside = i >= Math.min(start,end) && i <= Math.max(start,end)
+      selectRow(r, inside ? check : before.has(r.dataset.id))
+      r.classList.toggle("swiping", inside)
+    })
+    drawSelection()
+  }
+  function scroll() {
+    const top = $("head").getBoundingClientRect().bottom, bottom = Math.min(innerHeight,scroller.getBoundingClientRect().bottom)
+    const delta = y < top+28 ? -8 : y > bottom-28 ? 8 : 0
+    if (!delta) return
+    const old = scroller.scrollTop
+    scroller.scrollTop += delta
+    if (old !== scroller.scrollTop) frame = requestAnimationFrame(scroll)
+  }
+  function finish() {
+    events.abort()
+    cancelAnimationFrame(frame)
+    if (!dragging) return
+    dragging = false
+    body.classList.remove("dragging")
+    draw()
+  }
+  document.addEventListener("selectstart", e => e.preventDefault(), options)
+  document.addEventListener("pointermove", e => {
+    if (e.pointerId !== event.pointerId) return
+    if (!(e.buttons & 1) || !row.isConnected) return finish()
+    y = e.clientY
+    if (!dragging) {
+      if (Math.abs(y-event.clientY) < 5) return
+      dragging = true
+      body.setPointerCapture(event.pointerId)
+      body.classList.add("dragging")
+      scroller.addEventListener("scroll", paint, options)
+    }
+    paint()
+    cancelAnimationFrame(frame)
+    frame = requestAnimationFrame(scroll)
+  }, options)
+  document.addEventListener("pointerup", finish, options)
+  document.addEventListener("pointercancel", finish, options)
+  window.addEventListener("blur", finish, options)
 }
 $("check").onchange = () => {
   for (const row of $("rows").querySelectorAll("tr[data-id]")) {

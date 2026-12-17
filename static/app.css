@@ -55,7 +55,13 @@ th:first-child,td:first-child { padding-left:16px }
 th:last-child,td:last-child { padding-right:16px }
 tr:hover td { background:var(--field) }
 tr.checked td { background:var(--mark) }
+#rows.dragging, #rows.dragging * { cursor:crosshair; user-select:none }
+#rows tr.swiping td { background:color-mix(in srgb, var(--accent) 16%, var(--card)) }
+#rows tr.swiping td:first-child { box-shadow:inset 3px 0 var(--accent) }
 #period { min-height:23px; padding:0 3px }
+.token-unit { font-size:12px; min-height:26px; padding:2px 6px }
+.details td[title] { white-space:nowrap; font-variant-numeric:tabular-nums }
+td time { cursor:help }
 td small, td time, small { display:block; font-size:12px; color:var(--soft); margin-top:3px }
 td button,#batch #cancel { border:none; background:none; color:var(--accent); min-height:28px; padding:0 5px }
 td button:hover { text-decoration:underline }

@@ -234,6 +234,7 @@ export function createManager(store, gateway, directory) {
     return { ok: true }
   }
 
-  return { state, lanes, usage: stats, refresh, preview: data => imports(data, false), import: data => imports(data, true),
+  return { state, lanes, usage: stats, refresh, admin: ({ key }) => gateway.configure(key),
+    preview: data => imports(data, false), import: data => imports(data, true),
     proxy: data => change(data, false), toggle: data => change(data, true) }
 }

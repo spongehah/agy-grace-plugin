@@ -2,8 +2,9 @@ import { timingSafeEqual } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { problem } from "./core/gateway.mjs"
 
-const routes = new Set(["GET state", "GET lanes", "GET usage", "GET costs", "POST proxy", "POST probe", "POST preview", "POST import", "POST toggle", "POST refresh", "POST admin"])
-const types = { "index.html": "text/html", "app.css": "text/css", "app.js": "text/javascript" }
+const routes = new Set(["GET state", "GET lanes", "GET usage", "GET costs", "POST proxy", "POST probe", "POST preview", "POST import",
+  "POST toggle", "POST refresh", "POST admin", "POST testmodels", "POST testaccount", "POST saveproxy", "POST deleteproxies"])
+const types = { "index.html": "text/html", "app.css": "text/css", "app.js": "text/javascript", "account-test.js": "text/javascript" }
 // Pin the UI to this loaded handler even if Git updates its files in place.
 const files = new Map(Object.entries(types).map(([name, type]) => [
   "/" + (name === "index.html" ? "" : name),
@@ -47,7 +48,7 @@ export function handler(manager, session, port) {
         try { body = await req.json() } catch { throw problem("JSON 格式错误") }
         if (!body || typeof body !== "object" || Array.isArray(body)) throw problem("请求格式错误")
       }
-      const write = ["proxy", "import", "toggle", "admin"].includes(op)
+      const write = ["proxy", "import", "toggle", "admin", "saveproxy", "deleteproxies"].includes(op)
       if (write && writing) throw problem("另一项操作尚未完成，请刷新后重试", 409)
       if (write) writing = true
       try { return json(await manager[op](body)) }

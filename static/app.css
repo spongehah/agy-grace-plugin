@@ -51,6 +51,14 @@ main { padding:20px 2.6vw; max-width:2050px; margin:auto }
 #probeBar button { min-height:30px; padding-block:3px }
 #probeRun { color:var(--accent); background:var(--mark); font-weight:600 }
 #probeProgress { color:var(--soft); font-size:12px }
+#proxyFields { display:grid; gap:12px; grid-template-columns:1fr 1fr }
+#proxyFields label { min-width:0 }
+#proxyFields .full { grid-column:1/-1 }
+#proxyImpact, #authWarning { color:var(--warn); font-size:12px; margin:6px 0 }
+#proxyRemoval .line { grid-template-columns:1fr 1fr }
+#proxyRemoval .retain { color:var(--soft) }
+#proxyRemoval .remove { color:var(--bad) }
+dialog:has(#proxyRemoval) #commit { background:var(--bad); border-color:var(--bad) }
 .probe-error { max-width:190px; white-space:normal; overflow-wrap:anywhere; color:var(--bad) }
 .probe-country[title] { cursor:help; text-decoration:underline dotted var(--soft); text-underline-offset:4px }
 td button[data-probe]:disabled { color:var(--soft) }
@@ -113,6 +121,9 @@ dialog { width:min(660px, 95vw); color:var(--text); background:var(--card); bord
 dialog::backdrop { background:#10222f66 }
 dialog .bar { padding:14px 0 0 }
 dialog #body { margin-top:14px; overflow-wrap:anywhere }
+#testPrompt { display:block; width:100%; margin:3px 0; resize:vertical; font:inherit; padding:8px 10px; color:inherit; background:var(--card); border:1px solid var(--line); border-radius:7px }
+#testResults article { padding:10px 0; border-bottom:1px solid var(--line) }
+#testResults article p { white-space:pre-wrap; margin:5px 0 0 }
 dialog select, dialog input:not([type=checkbox]) { width:100%; max-width:none; margin:3px 0 }
 dialog .preview { max-height:40vh; overflow:auto; margin:10px 0 }
 .preview label, .preview .line { display:grid; grid-template-columns:auto 1fr 1fr; gap:10px; border-bottom:1px solid var(--line); align-items:center; padding:7px 0 }

@@ -245,11 +245,12 @@ function accountRow(a) {
     '<td>'+quota(a)+'</td><td>'+(u ? number(u.calls)+" 次 · "+number(u.errors)+' 失败<small>'+countWords(u.input+u.output)+' Token</small>'+costLabel(a.id,u) : "—")+'</td>'+
     '<td data-lane="'+id+'"></td><td>'+(joined ? joined.toLocaleDateString("zh-CN")+'<small>'+joined.toLocaleTimeString("zh-CN",{hour12:false})+'</small>' : "—")+'</td>'+
     '<td title="'+date(a.lastUsed)+'">'+ago(a.lastUsed)+'</td>'+
-    '<td class="actions"><button data-action="refresh" title="读取此账号的官方额度" '+(refreshing.has(a.id)?"disabled":"")+'>'+(refreshing.has(a.id)?"读取中":"刷新")+'</button>'+
+    '<td class="actions"><button data-action="test" title="测试此账号的模型连接">测试</button>'+
+    '<button data-action="refresh" title="读取此账号的官方额度" '+(refreshing.has(a.id)?"disabled":"")+'>'+(refreshing.has(a.id)?"读取中":"刷新")+'</button>'+
     '<button data-action="proxy">代理</button><button data-action="'+(a.on?'off" class="danger':'on')+'" '+(state.admin?"":'disabled title="需配置本机 Admin 密钥"')+'>'+(a.on?"停用":"启用")+'</button></td></tr>'+(open ? details(a) : "")
 }
 // A saved proxy ID survives edits. Scope selections and readings to its current connection.
-const probeSelection = new Map(), probeResults = new Map()
+const proxySelection = new Map(), probeResults = new Map()
 const canProbe = p => p.testKey && !/^ssh:\/\//i.test(p.url)
 const regions = Intl.DisplayNames && new Intl.DisplayNames("zh-CN", {type:"region"})
 let probing
@@ -259,8 +260,8 @@ function country(code) {
   return /^[A-Z]{2}$/.test(loc) && regions ? regions.of(loc) || loc : loc
 }
 function reconcileProbes() {
-  const current = new Map(state.proxies.filter(canProbe).map(p => [p.id,p.testKey]))
-  for (const [id,key] of probeSelection) if (current.get(id) !== key) probeSelection.delete(id)
+  const current = new Map(state.proxies.map(p => [p.id,p.testKey]))
+  for (const [id,key] of proxySelection) if (current.get(id) !== key) proxySelection.delete(id)
   for (const [id,r] of probeResults) if (current.get(id) !== r.key) probeResults.delete(id)
 }
 function probeCells(p) {
@@ -280,12 +281,17 @@ function probeCells(p) {
 }
 function proxyRow(p) {
   const matches = state.accounts.filter(a => a.proxy.name === p.name)
-  const disabled = !canProbe(p), checked = probeSelection.has(p.id)
+  const disabled = !canProbe(p), checked = proxySelection.has(p.id)
   return '<tr data-proxy-id="'+esc(p.id)+'" class="'+(checked?"checked":"")+'">'+
-    '<td><input type="checkbox" aria-label="选择代理 '+esc(p.name)+'" '+(checked?"checked ":"")+(disabled?"disabled":"")+'></td>'+
+    '<td><input type="checkbox" aria-label="选择代理 '+esc(p.name)+'" '+(checked?"checked":"")+'></td>'+
     '<td><strong>'+esc(p.name)+'</strong></td><td>'+esc(p.url)+'</td>'+probeCells(p)+
     '<td>'+number(p.uses)+'</td><td><button data-proxy="'+esc(p.name)+'">'+matches.length+' 个账号 →</button></td>'+
-    '<td><button data-probe '+(disabled || probing?"disabled":"")+'>测试</button></td></tr>'
+    '<td><button data-probe '+(disabled || probing?"disabled":"")+'>测试</button>'+
+    '<button data-edit-proxy '+(p.editable ? "" : 'disabled title="请在 Magpie 网络设置中编辑此代理"')+'>编辑</button>'+
+    '<button data-delete-proxy class="danger">删除</button></td></tr>'
+}
+function probeTargets() {
+  return filtered.filter(p => canProbe(p) && (!proxySelection.size || proxySelection.has(p.id)))
 }
 function drawProbeBar() {
   const visible = [...$("rows").querySelectorAll("tr[data-proxy-id] input:enabled")]
@@ -293,11 +299,14 @@ function drawProbeBar() {
   $("probeCheck").disabled = !visible.length
   $("probeCheck").checked = selected > 0 && selected === visible.length
   $("probeCheck").indeterminate = selected > 0 && selected < visible.length
-  const n = filtered.filter(canProbe).length, count = probeSelection.size
-  $("probeAll").disabled = !n
+  const n = probeTargets().length, count = proxySelection.size
+  $("probeAll").disabled = !filtered.length
   $("probeClear").hidden = !count
+  $("proxyDelete").hidden = !count
+  $("proxyDelete").textContent = "删除已选（"+count+"）"
   $("probeRun").disabled = !!probing || !n
-  $("probeRun").textContent = count ? "测试已选（"+count+"）" : "测试全部筛选结果（"+n+"）"
+  $("probeRun").textContent = count ? "测试已选（"+n+"）" : "测试全部筛选结果（"+n+"）"
+  $("probeRun").title = "SSH 代理需在 Magpie 网络设置中测试"
   $("probeStop").hidden = !probing
   $("probeStop").disabled = !!probing?.stop
   $("probeProgress").textContent = probing ?
@@ -470,7 +479,7 @@ function resetFilters() {
   setDirection(true)
   metric = ""
   selected.clear()
-  probeSelection.clear()
+  proxySelection.clear()
   overview()
   draw(true)
 }
@@ -479,7 +488,7 @@ function navigate(proxies) {
   $("accounts").setAttribute("aria-pressed",String(!proxies))
   $("proxies").setAttribute("aria-pressed",String(proxies))
   for (const id of ["metrics","status","proxy","plan","pool","sort","direction","head"]) $(id).hidden = proxies
-  $("upload").hidden = $("proxyHead").hidden = $("probeBar").hidden = !proxies
+  $("proxyAdd").hidden = $("upload").hidden = $("proxyHead").hidden = $("probeBar").hidden = !proxies
   $("query").placeholder = proxies ? "搜索代理名称或地址" : "搜索邮箱、别名、代理名称或地址"
   $("note").textContent = proxies ? "测试通过代理访问 Cloudflare，悬停在国家或地区上可查看出口 IP。命名代理由 Magpie 共用，更名不影响原有绑定。" :
     "在账号行空白处上下拖动可批量勾选，从已选行拖动可取消勾选。点击账号查看明细，行内刷新会向 agy 请求该账号的额度。"
@@ -530,6 +539,7 @@ $("adminKey").onclick = () => {
   $("candidate").focus()
 }
 function edit(action, accounts) {
+  if (action==="test") return testAccounts(accounts)
   const {revision,proxies} = state
   const ids = accounts.map(a => a.id)
   if (!ids.length) return
@@ -623,6 +633,82 @@ async function refreshBatch(accounts) {
   reload()
 }
 
+function editProxy(proxy) {
+  if (proxy && !proxy.editable) return
+  const revision = state.proxyRevision
+  const endpoint = proxy ? new URL(proxy.url) : null
+  const protocol = endpoint?.protocol.slice(0,-1) || "http"
+  const host = endpoint?.hostname.replace(/^\[|\]$/g,"") || ""
+  const port = endpoint ? Number(endpoint.port || ({http:80,https:443})[protocol] || 1080) : ""
+  const protocols = ["http","https","socks5","socks5h"].map(value =>
+    '<option value="'+value+'" '+(value===protocol?"selected":"")+'>'+value.toUpperCase()+'</option>').join("")
+  const stored = proxy?.hasUser || proxy?.hasPass
+  const impact = proxy?.blockedBy?.length ?
+    '<p id="proxyImpact">修改将影响所有现有引用，包括 '+esc(proxy.blockedBy.join("、"))+'。</p>' : ""
+  const auth = stored ?
+    '<label class="full"><input id="clearAuth" type="checkbox"> 清除已保存的用户名和密码</label>'+
+    '<small id="authWarning" class="full" hidden>地址或协议已变更，原凭据不会自动沿用。请重新输入或勾选清除。</small>' : ""
+  const fields = '<div id="proxyFields">'+
+    '<label class="full">代理名称<input id="pxName" required value="'+esc(proxy?.name)+'" autocomplete="off"></label>'+
+    '<label>协议<select id="pxProtocol">'+protocols+'</select></label>'+
+    '<label>端口<input id="pxPort" required type="number" min="1" max="65535" value="'+port+'"></label>'+
+    '<label class="full">主机<input id="pxHost" required value="'+esc(host)+'" placeholder="IP 地址或域名" autocomplete="off"></label>'+
+    '<label>用户名<input id="pxUser" autocomplete="off" placeholder="'+(proxy?.hasUser?"已保存，留空保留":"选填")+'"></label>'+
+    '<label>密码<input id="pxPass" type="password" autocomplete="new-password" placeholder="'+(proxy?.hasPass?"已保存，留空保留":"选填")+'"></label>'+
+    auth+'</div>'
+  function moved() {
+    return $("pxProtocol").value !== protocol || $("pxHost").value.trim() !== host || Number($("pxPort").value) !== port
+  }
+  dialog(proxy ? "编辑代理" : "新增代理", impact+fields, proxy ? "保存修改" : "新增代理", async () => {
+    const name = $("pxName").value.trim(), host = $("pxHost").value.trim(), port = Number($("pxPort").value)
+    if (!name || !host || !Number.isInteger(port) || port<1 || port>65535) throw new Error("请填写名称、主机及有效端口（1–65535）")
+    const data = {revision,name,host,port,protocol:$("pxProtocol").value}
+    if (proxy) data.id = proxy.id
+    if ($("clearAuth")?.checked) data.clearAuth = true
+    else {
+      // Blank fields leave the stored login untouched only on the same endpoint.
+      const username = $("pxUser").value, password = $("pxPass").value
+      if (moved() && proxy?.hasUser && !username) throw new Error("请填写用户名")
+      if (moved() && proxy?.hasPass && !password) throw new Error("请填写密码")
+      if (username) data.username = username
+      if (password) data.password = password
+    }
+    await api("saveproxy",data)
+    modal.close()
+    notify(proxy ? "代理已更新" : "代理已新增")
+    reload()
+  })
+  if (stored) $("proxyFields").oninput = () => {
+    const clear = $("clearAuth").checked, changed = moved()
+    for (const [id,has] of [["pxUser",proxy.hasUser],["pxPass",proxy.hasPass]]) {
+      if (has) $(id).placeholder = clear ? "将清除" : changed ? "请重新输入" : "已保存，留空保留"
+    }
+    $("pxUser").disabled = $("pxPass").disabled = clear
+    $("authWarning").hidden = clear || !changed
+    $("problem").textContent = ""
+  }
+}
+function deleteProxies(items) {
+  if (!items.length) return
+  // Freeze both the confirmation list and its revision. Never submit referenced IDs.
+  const revision = state.proxyRevision, ids = []
+  const rows = items.map(p => {
+    const reason = p.blockedBy?.join("、") || (p.uses ? number(p.uses)+" 个账号引用" : "")
+    if (!reason) ids.push(p.id)
+    return '<div class="line"><span>'+esc(p.name)+'<small>'+esc(p.url)+'</small></span>'+
+      (reason ? '<span class="retain">保留 · '+esc(reason)+'</span>' : '<span class="remove">删除</span>')+'</div>'
+  }).join("")
+  const title = ids.length ? "确认删除代理" : "所选代理仍在使用"
+  const message = ids.length ? "删除后无法通过插件撤销，仍被引用的代理将保留。" : "请先解除以下引用。"
+  dialog(title,'<p>'+message+'</p><div class="preview" id="proxyRemoval">'+rows+'</div>', "删除 "+ids.length+" 项", !ids.length ? null : async () => {
+    const result = await api("deleteproxies",{revision,ids})
+    for (const id of ids) proxySelection.delete(id)
+    modal.close()
+    notify("已删除 "+result.count+" 项代理，保留 "+(items.length-result.count)+" 项")
+    reload()
+  })
+}
+
 // Send only the proxy fields. Exported proxy_key can contain credentials.
 async function upload(file) {
   if (!file) return
@@ -674,7 +760,7 @@ $("accounts").onclick = () => navigate(false)
 $("proxies").onclick = () => navigate(true)
 $("reload").onclick = () => { reload(); poll() }
 $("clear").onclick = resetFilters
-$("query").oninput = () => { selected.clear(); probeSelection.clear(); draw(true) }
+$("query").oninput = () => { selected.clear(); proxySelection.clear(); draw(true) }
 for (const id of ["status","proxy","plan","pool","size","period","sort"]) $(id).onchange = () => {
   if (["status","proxy","plan","pool"].includes(id)) selected.clear()
   $("direction").disabled = !$("sort").value
@@ -695,6 +781,11 @@ $("rows").onclick = event => {
   if (button.hasAttribute("data-probe")) {
     const id = button.closest("tr").dataset.proxyId
     return runProbes(state.proxies.filter(p => p.id === id && canProbe(p)))
+  }
+  if (button.matches("[data-edit-proxy], [data-delete-proxy]")) {
+    const proxy = state.proxies.find(p => p.id === button.closest("tr").dataset.proxyId)
+    if (!proxy) return
+    return button.hasAttribute("data-edit-proxy") ? editProxy(proxy) : deleteProxies([proxy])
   }
   if (button.dataset.proxy) {
     navigate(false)
@@ -722,9 +813,9 @@ $("rows").onchange = event => {
   if (event.target.matches("tr[data-proxy-id] input")) {
     const row = event.target.closest("tr"), id = row.dataset.proxyId
     const p = state.proxies.find(p => p.id === id)
-    if (!p || !canProbe(p)) return
-    if (event.target.checked) probeSelection.set(id,p.testKey)
-    else probeSelection.delete(id)
+    if (!p) return
+    if (event.target.checked) proxySelection.set(id,p.testKey)
+    else proxySelection.delete(id)
     row.classList.toggle("checked",event.target.checked)
     return drawProbeBar()
   }
@@ -816,18 +907,20 @@ $("batch").onclick = event => {
 $("probeCheck").onchange = () => {
   const ids = new Set([...$("rows").rows].map(r => r.dataset.proxyId))
   for (const p of filtered) {
-    if (!ids.has(p.id) || !canProbe(p)) continue
-    if ($("probeCheck").checked) probeSelection.set(p.id,p.testKey)
-    else probeSelection.delete(p.id)
+    if (!ids.has(p.id)) continue
+    if ($("probeCheck").checked) proxySelection.set(p.id,p.testKey)
+    else proxySelection.delete(p.id)
   }
   draw()
 }
 $("probeAll").onclick = () => {
-  for (const p of filtered.filter(canProbe)) probeSelection.set(p.id,p.testKey)
+  for (const p of filtered) proxySelection.set(p.id,p.testKey)
   draw()
 }
-$("probeClear").onclick = () => { probeSelection.clear(); draw() }
-$("probeRun").onclick = () => runProbes(filtered.filter(p => canProbe(p) && (!probeSelection.size || probeSelection.has(p.id))))
+$("probeClear").onclick = () => { proxySelection.clear(); draw() }
+$("probeRun").onclick = () => runProbes(probeTargets())
+$("proxyAdd").onclick = () => editProxy()
+$("proxyDelete").onclick = () => deleteProxies(filtered.filter(p => proxySelection.has(p.id)))
 $("probeStop").onclick = () => {
   if (probing) probing.stop = true
   drawProbeBar()

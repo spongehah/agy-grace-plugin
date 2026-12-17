@@ -6,6 +6,7 @@
   <title>agy grace plugin</title>
   <link rel="stylesheet" href="app.css">
   <script defer src="app.js"></script>
+  <script defer src="account-test.js"></script>
 </head>
 <body>
   <header>
@@ -42,7 +43,8 @@
         <select id="pool" aria-label="额度池"></select>
         <button id="clear">重置</button>
         <span class="spacer"></span>
-        <button id="upload" class="primary" hidden>导入 sub2api 代理</button>
+        <button id="upload" hidden>导入 sub2api 代理</button>
+        <button id="proxyAdd" class="primary" hidden>新增代理</button>
         <input type="file" hidden accept=".json,application/json" id="file">
         <select id="sort" aria-label="排序">
           <option value="joined">加入时间</option><option value="">Magpie 顺序</option>
@@ -57,6 +59,7 @@
         <strong id="selected"></strong>
         <button id="all">选择全部筛选结果</button>
         <button data-action="refresh">刷新额度</button>
+        <button data-action="test">测试连接</button>
         <button data-action="proxy">设置代理</button>
         <button data-action="on">启用</button>
         <button data-action="off">停用</button>
@@ -65,6 +68,7 @@
       <div id="probeBar" class="bar" hidden>
         <button id="probeAll">全选筛选结果</button>
         <button id="probeClear" hidden>取消选择</button>
+        <button id="proxyDelete" class="danger" hidden>删除已选</button>
         <span id="probeProgress" role="status"></span>
         <span class="spacer"></span>
         <button id="probeStop" class="danger" hidden>停止测试</button>
@@ -87,7 +91,7 @@
           </thead>
           <thead id="proxyHead" hidden>
             <tr>
-              <th><input id="probeCheck" type="checkbox" aria-label="选择本页可测试代理"></th>
+              <th><input id="probeCheck" type="checkbox" aria-label="选择本页代理"></th>
               <th>代理名称</th><th>地址</th><th>测试状态</th><th>延迟</th><th>出口国家 / 地区</th>
               <th>全部账号引用</th><th>关联 agy 账号</th><th>操作</th>
             </tr>

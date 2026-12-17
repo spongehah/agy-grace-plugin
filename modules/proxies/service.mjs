@@ -40,6 +40,32 @@ function accountUses(providers) {
   return uses
 }
 
+// Match Magpie's native delete guard, including choices outside agy-cli.
+function references(settings, providers, saved, uses) {
+  const refs = new Map()
+  function add(value, label) {
+    if (!value?.trim().startsWith('@')) return
+    const id = value.trim().slice(1)
+    if (!refs.has(id)) refs.set(id, new Set())
+    refs.get(id).add(label)
+  }
+  add(settings.proxy, '全局代理')
+  add(settings.pluginProxy, '插件下载')
+  add(settings.updateProxy, '应用更新')
+  add(settings.syncProxy, '同步备份')
+  for (const value of Object.values(settings.modelProxies ?? {})) add(value, '模型代理')
+  for (const p of providers.providers ?? []) add(p.proxy, '供应商代理')
+  for (const [value, count] of uses) add(value, count + ' 个账号或密钥')
+  for (const group of saved) {
+    for (const member of group.members ?? []) add('@' + member, '代理组「' + group.name + '」')
+  }
+  return refs
+}
+
+function editable(p) {
+  return !p.members?.length && !!address(p.url)?.mergeable
+}
+
 // Invalidate results when a proxy or a group member changes. A per-process
 // key keeps the fingerprint from exposing a reusable password hash.
 const signingKey = randomBytes(32)
@@ -51,14 +77,85 @@ function testKey(proxy, byID) {
 export function listProxies(settings, providers) {
   const uses = accountUses(providers)
   const saved = savedProxies(settings)
+  const refs = references(settings, providers, saved, uses)
   const byID = new Map(saved.map(p => [p.id, p]))
   return saved.map(p => ({
     id: p.id,
     name: p.name,
     url: p.members?.length ? '代理组' : address(p.url)?.url ?? '',
     uses: uses.get('@' + p.id) ?? 0,
+    blockedBy: Array.from(refs.get(p.id) ?? []),
+    hasUser: !!p.user,
+    hasPass: !!p.pass,
+    editable: editable(p),
     testKey: testKey(p, byID),
   }))
+}
+
+function newID(ids) {
+  let id
+  do { id = 'px' + randomBytes(5).toString('hex') } while (ids.has(id))
+  ids.add(id)
+  return id
+}
+
+export function saveProxy(settings, input) {
+  const saved = savedProxies(settings)
+  const old = saved.find(p => p.id === input.id)
+  if (input.id !== undefined && !old) throw problem('代理已不存在，请刷新列表', 409)
+  if (old && !editable(old)) throw problem('请在 Magpie 网络设置中编辑此代理')
+  const { name, protocol, host, port, username, password, clearAuth } = input
+  const row = {}
+  const error = parseRow({ name, protocol, host, port, username, password }, row)
+  if (error) throw problem(error)
+  if (saved.some(p => p !== old && p.name.trim().toLowerCase() === row.name.toLowerCase())) {
+    throw problem('代理名称已存在，请换一个名称')
+  }
+  const user = username?.trim()
+  if ([user, password].some(s => s && /[\x00-\x1f\x7f]/.test(s))) throw problem('代理凭据中不能包含控制字符')
+  // Never silently transfer credentials to a different server.
+  if (old && address(old.url).url !== row.url && clearAuth !== true &&
+      ((old.user && !user) || (old.pass && !password))) {
+    throw problem('连接地址已更改，请重新输入原有凭据或明确清除')
+  }
+  const proxy = old ?? { id: newID(new Set(saved.map(p => p.id))) }
+  proxy.name = row.name
+  proxy.url = row.url
+  if (clearAuth === true) {
+    delete proxy.user
+    delete proxy.pass
+  } else {
+    if (user) proxy.user = user
+    if (password) proxy.pass = password
+  }
+  if (!old) saved.push(proxy)
+  settings.proxies = saved
+  // Magpie mirrors the first member for clients predating proxy groups.
+  for (const group of saved) {
+    if (group.members?.[0] !== proxy.id) continue
+    for (const field of ['url', 'user', 'pass', 'key', 'hostKey']) {
+      if (proxy[field]) group[field] = proxy[field]
+      else delete group[field]
+    }
+  }
+  return { count: 1 }
+}
+
+export function deleteProxies(settings, providers, ids) {
+  if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== 'string') || new Set(ids).size !== ids.length) {
+    throw problem('请选择要删除的代理')
+  }
+  const saved = savedProxies(settings)
+  const removing = new Set(ids)
+  const keep = saved.filter(p => !removing.has(p.id))
+  if (saved.length - keep.length !== ids.length) throw problem('代理已变更，请刷新后重试', 409)
+  const maps = [settings.modelProxies, ...(providers.providers ?? []).map(p => p.accountProxies)]
+  if (maps.some(m => m != null && (typeof m !== 'object' || Array.isArray(m))) ||
+      saved.some(p => p.members != null && !Array.isArray(p.members))) throw problem('无法核实代理引用，未删除', 409)
+  const refs = references(settings, providers, saved, accountUses(providers))
+  if (ids.some(id => refs.has(id))) throw problem('有代理仍被引用，未删除任何项目，请刷新后重试', 409)
+  settings.proxies = keep
+  return { count: ids.length }
 }
 
 // The gateway's live group health is private. Check actual members instead
@@ -212,9 +309,7 @@ export function applyImport(settings, providers, payload, indices) {
     const { action, name, url } = rows[index]
     if (action === 'rename') renamed.set(matches.get(index), name)
     if (action === 'add') {
-      let id
-      do { id = 'px' + randomBytes(5).toString('hex') } while (ids.has(id))
-      ids.add(id)
+      const id = newID(ids)
       const { username, password } = payload.proxies[index]
       const proxy = { id, name, url }
       if (username) proxy.user = username

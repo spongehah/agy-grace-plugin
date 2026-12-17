@@ -3,7 +3,8 @@ import { problem } from "../../core/gateway.mjs"
 import { accountStatus } from "./status.mjs"
 import { periods } from "../../core/periods.mjs"
 import { createUsageReader, emptyUsage } from "./usage.mjs"
-import { createProbe, listProxies, previewImport, applyImport } from "../proxies/service.mjs"
+import { connectionTests } from "./connection.mjs"
+import { createProbe, listProxies, previewImport, applyImport, saveProxy, deleteProxies } from "../proxies/service.mjs"
 
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 const keyOf = user => user.trim().toLowerCase()
@@ -87,7 +88,7 @@ export function createManager(store, gateway, directory) {
   let current
   async function config() {
     const [s, p] = await Promise.all([store.read("settings.json"), store.read("providers.json")])
-    return { s, p, settings: s.value, providers: p.value }
+    return { s, p, settings: s.value, providers: p.value, proxyRevision: digest([s.revision, p.revision]) }
   }
 
   async function snapshot(withLive = false) {
@@ -122,7 +123,7 @@ export function createManager(store, gateway, directory) {
   }
 
   async function state() {
-    const { provider, settings, providers, rows, revision, disabled, live } = await snapshot(true)
+    const { provider, settings, providers, rows, revision, proxyRevision, disabled, live } = await snapshot(true)
     const warnings = []
     const id = provider.id
     const proxies = listProxies(settings, providers)
@@ -151,7 +152,7 @@ export function createManager(store, gateway, directory) {
         ...status, ...readings(totals, key) }
     })
     current = { id, rows: rows.map(({ id, key }) => ({ id, key })) }
-    return { revision, accounts: items, proxies, admin: !!live, warnings }
+    return { revision, proxyRevision, accounts: items, proxies, admin: !!live, warnings }
   }
 
   // Share each summary between the list, expanded rows and other open tabs.
@@ -185,6 +186,26 @@ export function createManager(store, gateway, directory) {
     return { lanes }
   }
 
+  // Share the same guarded settings write for imports and manual changes.
+  function writeProxies({ s, p }, mutate) {
+    return store.update("settings.json", s.revision, data => {
+      const result = mutate(data)
+      if (result.count) {
+        if (data.proxyNames != null && !object(data.proxyNames)) throw stale()
+        data.proxyNames = { ...data.proxyNames, ...Object.fromEntries(data.proxies.map(x => [x.id, x.name])) }
+      }
+      return result
+    }, { "providers.json": p.revision })
+  }
+
+  async function editProxies(input, remove) {
+    const snap = await config()
+    if (input.revision !== snap.proxyRevision) throw stale()
+    return writeProxies(snap, data => remove
+      ? deleteProxies(data, snap.providers, input.ids)
+      : saveProxy(data, input))
+  }
+
   // Bind the preview to both files and to the actual submitted connection data.
   async function imports({ payload, revision, indices }, save) {
     const { s, p, settings, providers } = await config()
@@ -194,16 +215,10 @@ export function createManager(store, gateway, directory) {
     try { preview = previewImport(settings, providers, payload) }
     catch { throw problem("无法解析 sub2api 代理，请检查文件及已有代理配置") }
     if (!save) return { ...preview, revision: token }
-    return store.update("settings.json", s.revision, data => {
-      let result
-      try { result = applyImport(data, providers, payload, indices) }
+    return writeProxies({ s, p }, data => {
+      try { return applyImport(data, providers, payload, indices) }
       catch { throw problem("请选择有效代理并重新预览") }
-      if (result.count) {
-        if (data.proxyNames != null && !object(data.proxyNames)) throw stale()
-        data.proxyNames = { ...data.proxyNames, ...Object.fromEntries(data.proxies.map(x => [x.id, x.name])) }
-      }
-      return result
-    }, { "providers.json": p.revision })
+    })
   }
 
   async function change({ ids, revision, choice, on }, toggle) {
@@ -270,7 +285,12 @@ export function createManager(store, gateway, directory) {
     return { ok: outcome !== "failed", outcome }
   }
 
-  return { state, lanes, costs, usage: stats, refresh, probe: createProbe(store), admin: ({ key }) => gateway.configure(key),
+  const tests = connectionTests(gateway, async ids => {
+    const snap = await snapshot()
+    return { provider: snap.provider.id, logins: selected(snap, ids) }
+  })
+  return { state, lanes, costs, usage: stats, refresh, ...tests, probe: createProbe(store), admin: ({ key }) => gateway.configure(key),
+    saveproxy: data => editProxies(data, false), deleteproxies: data => editProxies(data, true),
     preview: data => imports(data, false), import: data => imports(data, true),
     proxy: data => change(data, false), toggle: data => change(data, true) }
 }

@@ -59,10 +59,12 @@ async function saveKey(directory, key) {
 export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory = join(homedir(), ".config/agy-grace-plugin"), getKey = () => adminKey(keyDirectory), request = fetch } = {}) {
   // The host passes its listener as host:port. Never forward keys to another machine.
   const port = Number(address?.match(/:(\d+)$/)?.[1] || 3425)
-  const base = "http://127.0.0.1:" + port + "/v1/magpie/"
+  const root = "http://127.0.0.1:" + port + "/v1/"
+  const base = root + "magpie/"
+  const localKey = () => process.env.MAGPIE_LOCAL_KEY || process.env.MAGPIE_KEY
   async function call(route, body, suppliedKey) {
     const admin = route.startsWith("admin/")
-    const key = admin ? suppliedKey ?? await getKey() : process.env.MAGPIE_LOCAL_KEY || process.env.MAGPIE_KEY
+    const key = admin ? suppliedKey ?? await getKey() : localKey()
     if (admin && !key) throw problem("本机管理密钥缺失或权限不正确", 403)
     const headers = { "Content-Type": "application/json" }
     if (key) headers.Authorization = "Bearer " + key
@@ -92,6 +94,52 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
     async live(id) {
       const state = await call("admin/providers")
       return state.providers.find(p => p.id === id && p.account?.builtin === "agy-cli") ?? null
+    },
+    async accounts(id) {
+      const result = await call("accounts?provider=" + encodeURIComponent(id) + "&models=full")
+      if (!Array.isArray(result?.data)) throw problem("网关未返回账号模型列表", 502)
+      return result.data
+    },
+    async chat(provider, pin, model, effort, prompt) {
+      // A stable pin restricts routing to this account even on a failed call.
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Magpie-Account": encodeURIComponent(pin),
+        "X-Magpie-Response-Model": "member",
+        "X-Magpie-Session": "grace-test-" + randomUUID(),
+      }
+      const key = localKey()
+      if (key) headers.Authorization = "Bearer " + key
+      const body = { model, stream: false, messages: [{ role: "user", content: prompt }] }
+      if (effort) body.reasoning_effort = effort
+      const start = performance.now()
+      let response, data
+      try {
+        response = await request(root + "chat/completions", {
+          method: "POST", headers, body: JSON.stringify(body), redirect: "error", proxy: null,
+          signal: AbortSignal.timeout(80000),
+        })
+        if (response.ok) data = await response.json()
+        else await response.body?.cancel()
+      } catch (err) {
+        if (err.name === "TimeoutError" || err.name === "AbortError") throw problem("测试超时，请稍后重试", 504)
+        throw problem("无法读取网关回复，请检查连接", 502)
+      }
+      // Error bodies can include credentials, account lists or verification links.
+      if (!response.ok) {
+        const reason = { 400: "模型或请求参数不受支持", 401: "密钥或登录失效", 403: "访问被拒绝",
+          404: "该账号或模型不可用", 429: "限流、冷却或额度不足", 503: "暂时无法提供服务" }
+        throw problem("HTTP " + response.status + " · " + (reason[response.status] || "模型请求失败"), 502)
+      }
+      const source = response.headers.get("X-Magpie-Provider")
+      const actual = response.headers.get("X-Magpie-Model") || data?.model
+      if ((source && source !== provider) || actual !== model) throw problem("无法确认由所选模型应答", 502)
+      const content = data?.choices?.[0]?.message?.content
+      const text = Array.isArray(content) ? content.filter(x => x?.type === "text" && typeof x.text === "string").map(x => x.text).join("") : content
+      if (data?.error || typeof text !== "string" || !text.trim()) throw problem("网关未返回有效的文本回复", 502)
+      const count = n => Number.isSafeInteger(n) && n >= 0 ? n : null
+      return { ok: true, model, text: text.length > 8192 ? text.slice(0, 8192) + "…" : text,
+        ms: Math.round(performance.now() - start), input: count(data.usage?.prompt_tokens), output: count(data.usage?.completion_tokens) }
     },
     // Most log entries have no price. Use Magpie's effective price including
     // its cache, model and provider rates, and discard unrelated usage data.

@@ -24,11 +24,13 @@ const hours = n => n % 24 === 0 ? n / 24 + "d" : n+"h"
 async function api(path, data) {
   const headers = {"X-Grace-Session":session}
   if (data) headers["Content-Type"] = "application/json"
-  const response = await fetch("api/"+path, {method:data ? "POST" : "GET", headers, body:JSON.stringify(data)})
+  const response = await fetch("api/"+path, {method:data ? "POST" : "GET", headers, body:JSON.stringify(data), redirect:"error"})
+  if (response.status === 404 && (path === "capabilities" || path === "admin")) throw new Error(serviceMismatch)
   const result = await response.json().catch(() => null)
   if (!response.ok || !result) throw new Error(result?.error || "服务暂不可用，请重新打开插件")
   return result
 }
+const serviceMismatch = "插件后台尚未更新，暂时无法验证密钥。请等待进行中的请求结束，刷新整个 Magpie Web 后重试。若仍失败，请在空闲时停用再启用插件。"
 function notify(text) {
   clearTimeout(toastTimer)
   $("message").textContent = text
@@ -169,6 +171,27 @@ $("rows").addEventListener("change", event => {
   tokenUnit = event.target.value
   draw()
 })
+let costSnapshot, costRequest = 0
+async function readCosts() {
+  if (proxyPage || !state.accounts.length) return
+  const hours = Number($("period").value), request = ++costRequest
+  const result = await api("costs?hours="+hours).catch(() => null)
+  if (request !== costRequest) return
+  costSnapshot = { hours, ...result }
+  if (!proxyPage) draw()
+}
+function costLabel(id, usage) {
+  if (costSnapshot?.hours !== usage.hours) return '<small>金额读取中…</small>'
+  const row = costSnapshot.costs?.[id]
+  if (!row) {
+    if (costSnapshot.costs && !usage.calls && !usage.input && !usage.output) return '<small>金额 $0.00</small>'
+    return '<small>金额暂不可用</small>'
+  }
+  if (row.unpriced && row.cost === 0) return '<small>暂无定价</small>'
+  const value = row.cost > 0 && row.cost < 0.001 ? "&lt;$0.001" : "$"+row.cost.toFixed(row.cost > 0 && row.cost < 1 ? 3 : 2)
+  const note = row.unpriced ? " · "+number(row.unpriced)+" 条记录未定价" : ""
+  return '<small title="Magpie 网关估算（美元） · '+date(costSnapshot.at)+note+'">估算 '+value+(row.unpriced ? "（部分）" : "")+'</small>'
+}
 function accountRow(a) {
   const id = esc(a.id), checked = selected.has(a.id), open = openRows.has(a.id), u = usageOf(a)
   const joined = a.joinedAt ? new Date(a.joinedAt) : null
@@ -176,7 +199,7 @@ function accountRow(a) {
     '<td><button class="expand" data-action="expand" aria-expanded="'+open+'"><span title="'+esc(a.user)+'">'+esc(a.name || a.user)+'</span></button>'+
     (a.name && a.name!==a.user ? '<small class="clip">'+esc(a.user)+'</small>' : "")+'<small>'+esc(a.plan || "—")+'</small></td>'+
     '<td><div class="tags">'+a.tags.map(tag).join("")+'</div></td><td><span class="clip">'+esc(a.proxy.name)+'</span><small class="clip" title="'+esc(a.proxy.url)+'">'+esc(a.proxy.url || a.proxy.source)+'</small></td>'+
-    '<td>'+quota(a)+'</td><td>'+(u ? number(u.calls)+" 次 · "+number(u.errors)+' 失败<small>'+countWords(u.input+u.output)+' Token</small>' : "—")+'</td>'+
+    '<td>'+quota(a)+'</td><td>'+(u ? number(u.calls)+" 次 · "+number(u.errors)+' 失败<small>'+countWords(u.input+u.output)+' Token</small>'+costLabel(a.id,u) : "—")+'</td>'+
     '<td data-lane="'+id+'"></td><td>'+(joined ? joined.toLocaleDateString("zh-CN")+'<small>'+joined.toLocaleTimeString("zh-CN",{hour12:false})+'</small>' : "—")+'</td>'+
     '<td title="'+date(a.lastUsed)+'">'+ago(a.lastUsed)+'</td>'+
     '<td class="actions"><button data-action="refresh" title="读取此账号的官方额度" '+(refreshing.has(a.id)?"disabled":"")+'>'+(refreshing.has(a.id)?"读取中":"刷新")+'</button>'+
@@ -248,6 +271,7 @@ async function reload() {
     lastRead = new Date().toLocaleTimeString("zh-CN",{hour12:false})
     $("updated").textContent = "更新于 "+lastRead
     draw()
+    readCosts()
     poll()
   } catch (e) { readError = e.message; if (!lastRead) draw() }
   finally {
@@ -315,7 +339,7 @@ function navigate(proxies) {
   $("note").textContent = proxies ? "命名代理由 Magpie 共用。导入更新名称后，已有绑定继续使用相同的代理 ID。" :
     "在账号行空白处上下拖动可批量勾选，从已选行拖动可取消勾选。点击账号查看明细，行内刷新会向 agy 请求该账号的额度。"
   resetFilters()
-  if (!proxies && lastRead) poll()
+  if (!proxies && lastRead) { readCosts(); poll() }
 }
 
 // Every edit owns the revision that was on screen when it was opened.
@@ -350,6 +374,9 @@ $("adminKey").onclick = () => {
       const key = input.value.trim()
       input.value = ""
       if (!key) throw new Error("请输入管理密钥")
+      // Never submit a secret to an old service still occupying the port.
+      const capabilities = await api("capabilities")
+      if (!capabilities.admin) throw new Error(serviceMismatch)
       await api("admin", { key })
       modal.close()
       notify("管理密钥已验证并保存")
@@ -457,6 +484,7 @@ $("clear").onclick = resetFilters
 $("query").oninput = () => { selected.clear(); draw(true) }
 for (const id of ["status","proxy","plan","pool","size","period","sort"]) $(id).onchange = () => {
   if (["status","proxy","plan","pool"].includes(id)) selected.clear()
+  if (id === "period") readCosts()
   $("direction").disabled = !$("sort").value
   draw(true)
 }

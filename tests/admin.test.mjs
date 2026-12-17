@@ -49,6 +49,8 @@ const fixture = run => async () => {
 }
 
 test("only a paired POST validates and saves a key, and later reads use the replacement", fixture(async ({ api, path, keyDirectory, calls }) => {
+  await api("capabilities", undefined, 403, "0".repeat(64))
+  assert.deepEqual(await api("capabilities", undefined, 200), { admin: true })
   await api("admin", { key: oldKey }, 403, "0".repeat(64))
   await api("admin", undefined, 404)
   assert.equal((await api("state", undefined, 200)).admin, false)

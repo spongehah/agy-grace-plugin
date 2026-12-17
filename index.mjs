@@ -3,7 +3,22 @@ import { createGateway } from "./core/gateway.mjs"
 import { createManager } from "./modules/accounts/service.mjs"
 import { handler } from "./server.mjs"
 
-let service
+let service, retry
+
+// Magpie lets an old host finish live calls for up to ten minutes. Don't
+// hold up other plugins during that drain or give up the port after 1.6s.
+function listen(options, deadline) {
+  try {
+    service = Bun.serve(options)
+  } catch (error) {
+    if (error.code !== "EADDRINUSE" || Date.now() >= deadline) throw error
+    retry = setTimeout(() => {
+      retry = null
+      try { listen(options, deadline) }
+      catch { console.error("[agy grace plugin] 无法启动本机服务，请检查插件端口 " + options.port) }
+    }, 1000)
+  }
+}
 export default {
   id: "agy-grace-plugin",
   async server({ directory }, options = {}) {
@@ -12,17 +27,10 @@ export default {
     if (!/^[a-f0-9]{64}$/.test(options?.graceSession)) return {}
     const port = Number(options?.port ?? 3487)
     if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("插件端口无效")
-    if (!service) {
+    if (!service && !retry) {
       const manager = createManager(createStore(directory), createGateway(), directory)
       const fetch = handler(manager, options.graceSession, port)
-      for (let attempt = 0; !service; attempt++) {
-        try {
-          service = Bun.serve({ hostname: "127.0.0.1", port, idleTimeout: 90, maxRequestBodySize: 8 * 1024 * 1024, fetch })
-        } catch (error) {
-          if (error.code !== "EADDRINUSE" || attempt >= 8) throw error
-          await Bun.sleep(200)
-        }
-      }
+      listen({ hostname: "127.0.0.1", port, idleTimeout: 90, maxRequestBodySize: 8 * 1024 * 1024, fetch }, Date.now() + 11 * 60_000)
     }
     return {}
   },

@@ -154,6 +154,26 @@ export function createManager(store, gateway, directory) {
     return { revision, accounts: items, proxies, admin: !!live, warnings }
   }
 
+  // A rolling summary scans the log. Share that work between open tabs and
+  // only request the window currently displayed in the usage column.
+  const prices = new Map()
+  async function costs(hours) {
+    if (![5, 24, 168].includes(hours)) throw problem("不支持的用量窗口")
+    if (!current?.rows.length) return { costs: {} }
+    const { id, rows } = current
+    let entry = prices.get(hours)
+    if (entry?.id !== id || Date.now() - entry.at >= 30000) {
+      entry = { id, at: Date.now(), pending: gateway.costs(id, hours) }
+      prices.set(hours, entry)
+    }
+    const totals = await entry.pending
+    const costs = Object.create(null)
+    for (const row of rows) {
+      if (totals.has(row.key)) costs[row.id] = totals.get(row.key)
+    }
+    return { costs, at: entry.at }
+  }
+
   async function lanes() {
     const { id, rows } = current ?? { rows: [] }
     if (!rows.length) return { lanes: {} }
@@ -238,7 +258,7 @@ export function createManager(store, gateway, directory) {
     return { ok: true }
   }
 
-  return { state, lanes, usage: stats, refresh, admin: ({ key }) => gateway.configure(key),
+  return { state, lanes, costs, usage: stats, refresh, admin: ({ key }) => gateway.configure(key),
     preview: data => imports(data, false), import: data => imports(data, true),
     proxy: data => change(data, false), toggle: data => change(data, true) }
 }

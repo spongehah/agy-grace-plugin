@@ -1,10 +1,14 @@
 import { timingSafeEqual } from "node:crypto"
-import { readFile } from "node:fs/promises"
+import { readFileSync } from "node:fs"
 import { problem } from "./core/gateway.mjs"
 
-const routes = new Set(["GET state", "GET lanes", "GET usage", "POST proxy", "POST preview", "POST import", "POST toggle", "POST refresh", "POST admin"])
+const routes = new Set(["GET state", "GET lanes", "GET usage", "GET costs", "POST proxy", "POST preview", "POST import", "POST toggle", "POST refresh", "POST admin"])
 const types = { "index.html": "text/html", "app.css": "text/css", "app.js": "text/javascript" }
-const files = new Map(Object.keys(types).map(name => ["/" + (name === "index.html" ? "" : name), name]))
+// Pin the UI to this loaded handler even if Git updates its files in place.
+const files = new Map(Object.entries(types).map(([name, type]) => [
+  "/" + (name === "index.html" ? "" : name),
+  { type, body: readFileSync(new URL("./static/" + name, import.meta.url)) },
+]))
 
 export function handler(manager, session, port) {
   const headers = {
@@ -20,19 +24,20 @@ export function handler(manager, session, port) {
     try {
       const origin = req.headers.get("origin")
       if ((origin && origin !== "null") || req.headers.get("host") !== "127.0.0.1:" + port) throw problem("无权访问", 403)
-      const path = new URL(req.url).pathname
+      const url = new URL(req.url)
+      const path = url.pathname
       const file = files.get(path)
       if (file && req.method === "GET") {
-        const body = await readFile(new URL("./static/" + file, import.meta.url))
-        return new Response(body, { headers: { ...headers, "Content-Type": types[file] + "; charset=utf-8" } })
+        return new Response(file.body, { headers: { ...headers, "Content-Type": file.type + "; charset=utf-8" } })
       }
       if (req.method === "OPTIONS") return new Response(null, { status: 204, headers })
       const token = req.headers.get("x-grace-session")
       if (!/^[a-f0-9]{64}$/.test(session) || !/^[a-f0-9]{64}$/.test(token) ||
           !timingSafeEqual(Buffer.from(session), Buffer.from(token))) throw problem("请从 Magpie Web 重新打开插件", 403)
       const op = path.match(/^\/api\/([a-z]+)$/)?.[1]
+      if (req.method === "GET" && op === "capabilities") return json({ admin: typeof manager.admin === "function" })
       if (!routes.has(req.method + " " + op)) throw problem("接口不存在", 404)
-      let body
+      let body = op === "costs" ? Number(url.searchParams.get("hours")) : undefined
       if (req.method === "POST") {
         if (req.headers.get("content-type")?.split(";")[0] !== "application/json") throw problem("仅支持 JSON")
         try { body = await req.json() } catch { throw problem("JSON 格式错误") }

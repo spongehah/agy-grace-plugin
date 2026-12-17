@@ -92,6 +92,25 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
       const state = await call("admin/providers")
       return state.providers.find(p => p.id === id && p.account?.builtin === "agy-cli") ?? null
     },
+    // Most log entries have no price. Use Magpie's effective price including
+    // its cache, model and provider rates, and discard unrelated usage data.
+    async costs(id, hours) {
+      if (![5, 24, 168].includes(hours)) throw problem("不支持的用量窗口")
+      const summary = await call("usage?period=last:" + hours + "h")
+      if (!Array.isArray(summary?.accounts)) throw problem("网关金额暂不可用", 502)
+      const totals = new Map()
+      for (const row of summary.accounts) {
+        if (row?.provider !== id || typeof row.account !== "string") continue
+        const user = row.account.trim().toLowerCase()
+        if (!user || !Number.isFinite(row.cost) || row.cost < 0 ||
+            !Number.isSafeInteger(row.unpriced) || row.unpriced < 0) continue
+        const sum = totals.get(user) ?? { cost: 0, unpriced: 0 }
+        sum.cost += row.cost
+        sum.unpriced += row.unpriced
+        totals.set(user, sum)
+      }
+      return totals
+    },
     async lanes() {
       const result = await call("concurrency")
       if (!result.data) throw problem("实时并发暂不可用", 503)

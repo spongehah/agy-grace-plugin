@@ -55,6 +55,22 @@ for (const size of [10, 100, 500]) test("redacted snapshot with " + size + " acc
   assert.equal((await manager.usage()).stats["0"].usage.length, 3)
 }, size))
 
+test("usage costs are scoped to visible accounts and share one query per window", () => fixture(async ({ manager, gateway }) => {
+  const calls = []
+  gateway.costs = async (id, hours) => {
+    calls.push([id, hours])
+    return new Map([["a@x", { cost: hours / 10, unpriced: 1 }], ["hidden", { cost: 99, unpriced: 0 }]])
+  }
+  await manager.state()
+  const [a, b] = await Promise.all([manager.costs(24), manager.costs(24)])
+  assert.deepEqual(a, b)
+  assert.deepEqual(Object.keys(a.costs), ["0"])
+  assert.deepEqual(a.costs["0"], { cost: 2.4, unpriced: 1 })
+  assert.equal((await manager.costs(5)).costs["0"].cost, 0.5)
+  await assert.rejects(manager.costs(1), { status: 400 })
+  assert.deepEqual(calls, [["agy-cli", 24], ["agy-cli", 5]])
+}))
+
 test("account joinedAt normalizes login seen without changing Magpie's primary account", () => fixture(async ({ manager, load, save }) => {
   const logins = await load("logins")
   logins[0].seen = "2026-12-17T17:30:00.123456789+08:00"

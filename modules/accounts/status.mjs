@@ -1,0 +1,159 @@
+const list = value => Array.isArray(value) ? value : []
+const text = value => typeof value === "string" ? value.trim() : ""
+const restLabels = new Map([
+  ["quota", "配额耗尽"], ["verify", "需验证"], ["auth", "认证失败"], ["restricted", "账号受限"],
+])
+
+function iso(value) {
+  const ms = Date.parse(text(value))
+  return ms > 0 ? new Date(ms).toISOString() : null
+}
+
+// quotas.json keeps routing metadata parallel to windows. Its durations are Go nanoseconds.
+function quotaWindows(entry, now) {
+  const rows = list(entry?.quota?.windows)
+  const spans = list(entry?.spans)
+  const pools = new Set()
+  for (const [i, row] of rows.entries()) {
+    if (row?.pool && (row.aside || spans[i]?.aside)) pools.add(row.pool)
+  }
+
+  const windows = []
+  for (const [i, row] of rows.entries()) {
+    if (!row || typeof row !== "object") continue
+    const meta = spans[i]
+    // Model entries copy the tightest shared pool window. Keep each pool's own readings.
+    if (pools.has(row.pool) && !row.aside && !meta?.aside) continue
+    const model = text(meta?.model) || text(row.model)
+    const resetsAt = iso(row.resetsAt)
+    const stale = Boolean(row.notReadSince || (row.resetsAt && !(Date.parse(resetsAt) > now)))
+    const known = !stale && !row.text && row.display !== "Limits not available" &&
+      Number.isFinite(row.used) && row.used >= 0 && row.used <= 100
+    windows.push({
+      pool: text(row.pool), name: text(row.name), used: known ? row.used : null,
+      span: Number.isFinite(meta?.span) && meta.span > 0 ? meta.span / 1e9 : null,
+      resetsAt, stale,
+      ...(!known && { display: stale ? "待更新" : "暂无读数" }),
+      ...(model && { model }),
+    })
+  }
+  return windows
+}
+
+// Keep diagnostics categorical. Raw messages may contain verification links or proxy credentials.
+function quotaFailure(why) {
+  if (/disabled in this account for violation of Terms of Service|Google has disabled this account's access to Antigravity/i.test(why)) return "Google 已停用"
+  if (/#3501|valid license of this product/i.test(why)) return "无有效许可"
+  if (/verification required|VALIDATION_REQUIRED|needs to be verified|verify your account/i.test(why)) return "需验证"
+  if (/due to be renewed/i.test(why)) return "登录待续期"
+  if (/sign in again|sign-in (?:has expired|no longer works)|invalid_grant/i.test(why)) return "需重新登录"
+  if (/network|proxy|timed? ?out|deadline exceeded/i.test(why)) return "配额读取网络异常"
+  if (/not eligible|eligibility check failed|unsupported (?:country|region)/i.test(why)) return "资格检查未通过"
+  return "配额读取失败"
+}
+
+function restTag(rest, now) {
+  const until = iso(rest?.until)
+  const model = text(rest?.model)
+  const scope = { ...(model && { model }), ...(until && { until }) }
+  const rate = rest?.why === "rate" || rest?.rate
+  if (rest?.notice) {
+    // Magpie retains a notice without a vendor deadline for up to 35 days.
+    if (until ? Date.parse(until) <= now : !(Date.parse(rest.at) > now - 35 * 86400000)) return
+    if (!rate && rest.why !== "quota") return
+    return { label: rate ? "曾限流" : "曾耗尽配额", tone: "info", detail: "历史通知，当前冷却状态以网关为准", ...scope }
+  }
+  if (!(Date.parse(until) > now)) return
+  if (rest.why === "restricted" && rest.by === "disabled" && rest.vendor === "Google") {
+    return { label: "Google 已停用", tone: "bad", detail: "Google 已停用此账号的 Antigravity 服务。时间为 Magpie 的重试期限。", ...scope }
+  }
+  const label = rate ? "限流" : restLabels.get(rest.why) || (model ? "模型冷却" : "冷却中")
+  return { label, tone: "warn", ...scope }
+}
+
+// One immutable file snapshot serves every row in the table. Group once by account.
+const indexed = new WeakMap()
+function byAccount(source, key) {
+  if (!source || typeof source !== "object") return []
+  let groups = indexed.get(source)
+  if (!groups) {
+    groups = new Map()
+    for (const k of Object.keys(source)) {
+      const account = k.split("/", 1)[0]
+      if (!groups.has(account)) groups.set(account, [])
+      groups.get(account).push(k)
+    }
+    indexed.set(source, groups)
+  }
+  return groups.get(key) ?? []
+}
+
+function savedRests(key, rests, notices, now) {
+  const active = []
+  for (const [source, notice] of [[rests, false], [notices, true]]) {
+    for (const k of byAccount(source, key)) {
+      const row = source[k]
+      if (notice && Date.parse(rests?.[k]?.until) > now) continue
+      active.push({ ...row, notice, model: text(row?.model) || k.slice(key.length + 1) })
+    }
+  }
+  return active
+}
+
+export function accountStatus({ id, user, login, provider, rests, notices, quotas, misses, live, now = Date.now() }) {
+  const key = user.toLowerCase()
+  const entry = quotas?.[id + "/" + key]
+  const asOf = iso(entry?.at)
+  const windows = quotaWindows(entry, now)
+  const tags = []
+
+  // The live list includes current cooldowns and unexpired notices, including per-model ones.
+  const rows = live ? list(live.accountRests?.[key]) : savedRests(id + "@" + key, rests, notices, now)
+  for (const row of rows) {
+    const tag = restTag(row, now)
+    if (tag) tags.push(tag)
+  }
+  const current = list(live?.account?.logins).find(l => text(l?.user).toLowerCase() === key) ?? login
+  const host = live ?? provider
+  if (current?.lapsed) {
+    const reason = quotaFailure(current.lapsed)
+    const label = reason === "配额读取失败" ? "需重新登录" : reason
+    if (!tags.some(t => t.label === label)) tags.push({ label, tone: "bad" })
+  }
+  if (host?.off && (!host.offUntil || Date.parse(host.offUntil) > now)) {
+    tags.push({ label: "提供商已停用", tone: "muted", ...(host.offUntil && { until: iso(host.offUntil) }) })
+  }
+  if (host?.switchOnly) tags.push({ label: "仅切换登录", tone: "info" })
+  const timedOff = Date.parse(current?.offUntil) > now
+  if (timedOff || (current?.paused && !current.offUntil)) {
+    tags.push({ label: "已暂停", tone: "muted", ...(timedOff && { until: iso(current.offUntil) }) })
+  } else if (current?.on === false && !current.offUntil) {
+    tags.push({ label: "已停用", tone: "muted" })
+  } else if (current?.on || current?.offUntil) {
+    tags.push({ label: "已启用", tone: "ok", detail: "账号开关已开启" })
+  }
+  if (login?.first) tags.push({ label: "首选", tone: "info" })
+  if (text(live?.account?.agyOn).toLowerCase() === key) tags.push({ label: "agy 当前登录", tone: "info" })
+
+  // A newer failed read can coexist with the last good snapshot. A held reading is not an error.
+  const miss = list(misses?.[id + "|" + key]).at(-1)
+  if (text(miss?.why) && Date.parse(miss.to) > (asOf ? Date.parse(asOf) : 0)) {
+    const label = quotaFailure(miss.why)
+    if (!tags.some(t => t.label === label)) tags.push({ label, tone: "warn", detail: "最近一次配额读取失败" })
+  } else if (!windows.length) {
+    tags.push({ label: "未读取配额", tone: "muted" })
+  }
+  // One exhausted shared pool need not affect other models.
+  for (const w of windows) {
+    if (w.used !== 100) continue
+    const model = w.pool || w.model || ""
+    if (!tags.some(t => t.label === "配额耗尽" && (!t.model || t.model === model))) {
+      tags.push({ label: "配额耗尽", tone: "warn", model, until: w.resetsAt, detail: "额度窗口已用尽" })
+    }
+  }
+  if (windows.some(w => w.stale)) tags.push({ label: "配额待更新", tone: "muted" })
+  if (live && current?.on && windows.some(w => w.used != null) && tags.every(t => t.tone === "ok" || t.tone === "info")) {
+    tags.push({ label: "正常", tone: "ok", detail: "已有有效额度读数，网关当前未报告限制" })
+  }
+  return { tags, windows, asOf }
+}

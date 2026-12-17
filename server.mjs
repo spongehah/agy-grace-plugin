@@ -1,0 +1,50 @@
+import { timingSafeEqual } from "node:crypto"
+import { readFile } from "node:fs/promises"
+import { problem } from "./core/gateway.mjs"
+
+const routes = new Set(["GET state", "GET lanes", "GET usage", "POST proxy", "POST preview", "POST import", "POST toggle", "POST refresh"])
+const types = { "index.html": "text/html", "app.css": "text/css", "app.js": "text/javascript" }
+const files = new Map(Object.keys(types).map(name => ["/" + (name === "index.html" ? "" : name), name]))
+
+export function handler(manager, session, port) {
+  const headers = {
+    "Content-Security-Policy": "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+    "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
+    // Magpie serves the page in a sandbox with an opaque origin.
+    "Access-Control-Allow-Origin": "null", "Access-Control-Allow-Headers": "X-Grace-Session, Content-Type",
+    "Access-Control-Allow-Methods": "GET, POST",
+  }
+  const json = (data, status = 200) => Response.json(data, { status, headers })
+  let writing = false
+  return async function respond(req) {
+    try {
+      const origin = req.headers.get("origin")
+      if ((origin && origin !== "null") || req.headers.get("host") !== "127.0.0.1:" + port) throw problem("无权访问", 403)
+      const path = new URL(req.url).pathname
+      const file = files.get(path)
+      if (file && req.method === "GET") {
+        const body = await readFile(new URL("./static/" + file, import.meta.url))
+        return new Response(body, { headers: { ...headers, "Content-Type": types[file] + "; charset=utf-8" } })
+      }
+      if (req.method === "OPTIONS") return new Response(null, { status: 204, headers })
+      const token = req.headers.get("x-grace-session")
+      if (!/^[a-f0-9]{64}$/.test(session) || !/^[a-f0-9]{64}$/.test(token) ||
+          !timingSafeEqual(Buffer.from(session), Buffer.from(token))) throw problem("请从 Magpie Web 重新打开插件", 403)
+      const op = path.match(/^\/api\/([a-z]+)$/)?.[1]
+      if (!routes.has(req.method + " " + op)) throw problem("接口不存在", 404)
+      let body
+      if (req.method === "POST") {
+        if (req.headers.get("content-type")?.split(";")[0] !== "application/json") throw problem("仅支持 JSON")
+        try { body = await req.json() } catch { throw problem("JSON 格式错误") }
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw problem("请求格式错误")
+      }
+      const write = ["proxy", "import", "toggle"].includes(op)
+      if (write && writing) throw problem("另一项操作尚未完成，请刷新后重试", 409)
+      if (write) writing = true
+      try { return json(await manager[op](body)) }
+      finally { if (write) writing = false }
+    } catch (err) {
+      return err.status ? json({ error: err.message }, err.status) : json({ error: "读取或保存失败，请检查文件与网关状态" }, 500)
+    }
+  }
+}

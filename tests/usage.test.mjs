@@ -1,0 +1,102 @@
+import assert from "node:assert/strict"
+import { appendFile, mkdtemp, rename, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import test from "node:test"
+import { createUsageReader } from "../modules/accounts/usage.mjs"
+
+const id = "agy-cli-plugin"
+const now = Date.parse("2026-01-15T12:00:00Z")
+const hour = 3_600_000
+const time = hours => new Date(now - hours * hour).toISOString()
+
+function line(hours, fields = {}) {
+  return JSON.stringify({
+    t: time(hours), provider: id, providerAccount: " A@EXAMPLE.COM ", model: "model-a",
+    status: 200, in: 1, out: 2, cache_read: 3, ...fields,
+  }) + "\n"
+}
+
+async function fixture(t) {
+  const directory = await mkdtemp(join(tmpdir(), "agy-usage-"))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  return { path: join(directory, "usage.jsonl"), read: createUsageReader(directory) }
+}
+
+test("gateway totals count final outcomes and include token spend from handed-on attempts", async t => {
+  const { path, read } = await fixture(t)
+  await writeFile(path, [
+    line(1, { status: 503, handed_on: true, route_id: 42 }),
+    line(1, { route_id: 42, tries: 2 }),
+    line(5, { status: 429 }),
+    line(24, { err: "stream failed" }),
+    line(168, { status: 499, err_type: "agent_canceled" }),
+    line(169, { providerAccount: "old" }),
+    line(0, { source: "probe" }), line(0, { source: "reported" }),
+    line(0, { rejected: true }), line(0, { provider: "agy-tui" }),
+    line(0, { providerAccount: "", session_account: "wrong" }),
+    line(0, { providerAccount: "", host: "old host as B" }),
+    line(0, { t: "bad" }), "not JSON\n",
+  ].join(""))
+  const rows = await read(id, {}, now)
+  assert.equal(rows.size, 3)
+  assert.deepEqual(rows.get("a@example.com"), {
+    lastUsed: time(1),
+    usage: [
+      { hours: 5, calls: 2, success: 1, errors: 1, input: 3, output: 6, cacheRead: 9 },
+      { hours: 24, calls: 3, success: 1, errors: 2, input: 4, output: 8, cacheRead: 12 },
+      { hours: 168, calls: 4, success: 1, errors: 2, input: 5, output: 10, cacheRead: 15 },
+    ],
+  })
+  assert.equal(rows.get("old").lastUsed, time(169))
+  assert.equal(rows.get("old").usage[2].calls, 0)
+  assert.equal(rows.get("b").usage[0].calls, 1)
+})
+
+test("only complete lines count, even across UTF-8 boundaries and overlapping refreshes", async t => {
+  const { path, read } = await fixture(t)
+  assert.equal((await read(id, {}, now)).size, 0)
+  const long = Buffer.from(line(1, { providerAccount: "甲", padding: "x".repeat(300_000) }))
+  const split = long.indexOf("甲") + 1
+  await writeFile(path, long.subarray(0, split))
+  assert.equal((await read(id, {}, now)).size, 0)
+  await appendFile(path, long.subarray(split, -1))
+  assert.equal((await read(id, {}, now)).size, 0)
+  await appendFile(path, "\n" + line(2, { providerAccount: "甲" }))
+  const pages = await Promise.all([read(id, {}, now), read(id, {}, now)])
+  for (const rows of pages) assert.equal(rows.get("甲").usage[0].calls, 2)
+  await appendFile(path, line(0, { providerAccount: "甲" }))
+  const next = await read(id, {}, now)
+  assert.equal(next.get("甲").usage[0].calls, 3)
+  assert.equal(next.get("甲").lastUsed, time(0))
+  assert.equal(pages[0].get("甲").lastUsed, time(1))
+})
+
+test("windows expire without appends and respect model and global clear markers", async t => {
+  const { path, read } = await fixture(t)
+  await writeFile(path, line(5) + line(6, { model: "model-b" }) + line(4, { provider: "agy-cli" }))
+  assert.equal((await read(id, {}, now)).get("a@example.com").usage[0].calls, 1)
+  assert.equal((await read(id, {}, now + 1)).get("a@example.com").usage[0].calls, 0)
+  const settings = { usageCleared: [{ provider: id, model: "model-a", at: now - 5 * hour }] }
+  assert.equal((await read(id, settings, now + 1)).get("a@example.com").lastUsed, time(6))
+  settings.usageCleared.push({ at: now })
+  assert.equal((await read(id, settings, now + 1)).size, 0)
+  assert.equal((await read("agy-cli", {}, now)).get("a@example.com").lastUsed, time(4))
+})
+
+test("replacement, truncate, rewrite beyond the old cursor and deletion reset cached records", async t => {
+  const { path, read } = await fixture(t)
+  await writeFile(path, line(1))
+  await read(id, {}, now)
+  await writeFile(path, line(2) + line(3))
+  assert.equal((await read(id, {}, now)).get("a@example.com").lastUsed, time(2))
+  await writeFile(path + ".tmp", line(4) + line(5))
+  await rename(path + ".tmp", path)
+  assert.equal((await read(id, {}, now)).get("a@example.com").lastUsed, time(4))
+  await writeFile(path, "")
+  assert.equal((await read(id, {}, now)).size, 0)
+  await appendFile(path, line(1))
+  assert.equal((await read(id, {}, now)).size, 1)
+  await rm(path)
+  assert.equal((await read(id, {}, now)).size, 0)
+})

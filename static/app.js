@@ -1,0 +1,479 @@
+"use strict"
+const $ = id => document.getElementById(id)
+const session = location.hash.slice(1)
+document.documentElement.classList.toggle("dark", new URLSearchParams(location.search).get("theme") === "dark")
+const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))
+const number = value => Number.isFinite(value) ? value.toLocaleString("zh-CN") : "—"
+const date = value => value ? new Date(value).toLocaleString("zh-CN", {hour12:false}) : "—"
+const lower = value => String(value ?? "").toLowerCase()
+const countWords = n => n >= 1e6 ? (n/1e6).toFixed(2)+"M" : n >= 1e3 ? (n/1e3).toFixed(1)+"K" : number(n)
+const selected = new Set(), openRows = new Set(), refreshing = new Set()
+let state = {accounts:[], proxies:[], warnings:[]}, lanes, filtered = [], proxyPage = false, page = 1
+let metric = "", descending = true, loading = false, pending = false, toastTimer, lastRead = "", readError = ""
+const hours = n => n % 24 === 0 ? n / 24 + "d" : n+"h"
+
+async function api(path, data) {
+  const headers = {"X-Grace-Session":session}
+  if (data) headers["Content-Type"] = "application/json"
+  const response = await fetch("api/"+path, {method:data ? "POST" : "GET", headers, body:JSON.stringify(data)})
+  const result = await response.json().catch(() => null)
+  if (!response.ok || !result) throw new Error(result?.error || "服务暂不可用，请重新打开插件")
+  return result
+}
+function notify(text) {
+  clearTimeout(toastTimer)
+  $("message").textContent = text
+  $("message").hidden = false
+  toastTimer = setTimeout(() => { $("message").hidden = true }, 5200)
+}
+function ago(value) {
+  if (!value) return "—"
+  const age = Math.max(0, Date.now() - Date.parse(value))
+  return age < 60000 ? "刚刚" : age < 3600000 ? Math.floor(age/60000)+" 分钟前" : age < 86400000 ? Math.floor(age/3600000)+" 小时前" : Math.floor(age/86400000)+" 天前"
+}
+function countdown(value) {
+  const n = Math.ceil((Date.parse(value)-Date.now())/1000)
+  if (!n || n < 0) return "已过重置时间，待读取"
+  return (n >= 86400 ? Math.floor(n/86400)+" 天 " : "") + [n/3600%24,n/60%60,n%60].map(x => String(Math.floor(x)).padStart(2,"0")).join(":") + " 后重置"
+}
+function options(id, label, rows) {
+  const select = $(id), current = select.value
+  const html = '<option value="">'+label+'</option>' + rows.map(([value,text]) => '<option value="'+esc(value)+'">'+esc(text)+'</option>').join("")
+  if (select.innerHTML !== html) {
+    select.innerHTML = html
+    select.value = rows.some(([v]) => v === current) ? current : ""
+  }
+}
+function choices() {
+  const unique = values => [...new Set(values.filter(Boolean))].sort().map(v => [v,v])
+  options("status","全部状态", [
+    ["reset-soon","一小时内重置"], ["in-flight","使用中"],
+    ...unique(state.accounts.flatMap(a => a.tags.map(t => t.label)))
+  ])
+  options("pool","全部额度池", unique(state.accounts.flatMap(a => a.windows.map(w => w.pool))))
+  options("plan","全部套餐", unique(state.accounts.map(a => a.plan)))
+  options("proxy","全部代理", unique([...state.accounts.map(a => a.proxy.name), ...state.proxies.map(p => p.name)]))
+}
+const metrics = [
+  ["","全部账号","",() => true],
+  ["on","已启用","ok",a => a.on],
+  ["rest","冷却 / 限流","warn",a => a.tags.some(t => !t.label.startsWith("曾") && /冷却|限流/.test(t.label))],
+  ["off","已停用","",a => !a.on],
+  ["google","Google 已停用","bad",a => a.tags.some(t => /Google.*停用/.test(t.label))],
+]
+function overview() {
+  const current = document.activeElement?.dataset.metric
+  $("metrics").innerHTML = metrics.map(([id,text,tone,test]) =>
+    '<button data-metric="'+id+'" class="'+tone+'" aria-pressed="'+(id===metric)+'">'+text+'<b>'+state.accounts.filter(test).length+'</b></button>'
+  ).join("") + '<div>实时并发<b id="active"></b></div>'
+  if (current != null) $("metrics").querySelector('[data-metric="'+current+'"]')?.focus({preventScroll:true})
+}
+function windowsOf(account) {
+  const pool = $("pool").value
+  return account.windows.filter(w => !pool || w.pool === pool)
+}
+function current(w) {
+  return !w.stale && w.used != null && !(w.resetsAt && Date.parse(w.resetsAt) <= Date.now())
+}
+const usageOf = a => a.usage.find(u => u.hours === Number($("period").value))
+function order(a, key) {
+  const u = usageOf(a)
+  switch (key) {
+    case "quota": return Math.min(...windowsOf(a).filter(current).map(w => 100-w.used))
+    case "reset": return Math.min(...windowsOf(a).filter(current).map(w => Date.parse(w.resetsAt)).filter(Number.isFinite))
+    case "last": return Date.parse(a.lastUsed)
+    case "busy": return lanes ? lanes[a.id]?.busy || 0 : null
+    case "calls": return u?.calls
+    case "tokens": return u ? u.input+u.output : null
+  }
+}
+function matchesStatus(a) {
+  const key = $("status").value
+  if (key === "in-flight") return lanes?.[a.id]?.busy > 0
+  if (key === "reset-soon") return windowsOf(a).some(w => current(w) && Date.parse(w.resetsAt) <= Date.now()+3600000)
+  return !key || a.tags.some(t => t.label === key)
+}
+function filterRows() {
+  const q = lower($("query").value.trim())
+  if (proxyPage) return state.proxies.filter(p => lower(p.name+" "+p.url).includes(q))
+  const test = metrics.find(m => m[0]===metric)[3]
+  const rows = state.accounts.filter(a => test(a) &&
+    lower([a.user,a.name,a.proxy.name,a.proxy.url].join(" ")).includes(q) &&
+    matchesStatus(a) &&
+    (!$("plan").value || a.plan === $("plan").value) &&
+    (!$("proxy").value || a.proxy.name === $("proxy").value) &&
+    (!$("pool").value || windowsOf(a).length))
+  const key = $("sort").value
+  if (key) rows.sort((a,b) => {
+    const x = order(a,key), y = order(b,key)
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return Number.isFinite(x) ? -1 : Number.isFinite(y) ? 1 : 0
+    return descending ? y-x : x-y
+  })
+  return rows
+}
+function meter(w) {
+  const label = w.span ? hours(w.span/3600) : w.name || "额度"
+  const valid = current(w), value = valid ? Math.min(100, Math.max(0,w.used)) : 0
+  const tone = !valid ? "muted" : value >= 95 ? "bad" : value >= 75 ? "warn" : ""
+  const title = [w.pool,w.name,w.display,valid ? "剩余 "+(100-value).toFixed(1)+"%" : "暂无有效读数",w.resetsAt && "重置于 "+date(w.resetsAt)].filter(Boolean).join(" · ")
+  return '<div class="meter '+tone+'" title="'+esc(title)+'"><span class="clip">'+esc(label)+'</span><progress aria-label="已用" max="100" value="'+value+'"></progress><span>'+(valid ? +value.toFixed(1)+"%" : "—")+'</span></div>'
+}
+function quota(a) {
+  const main = windowsOf(a).filter(w => !w.model)
+  const groups = new Map()
+  for (const w of main.length ? main : windowsOf(a)) {
+    const key = w.pool || w.model || "额度"
+    if (!groups.has(key)) groups.set(key,[])
+    groups.get(key).push(w)
+  }
+  return [...groups].map(([name,ws]) => '<small class="clip">'+esc(name)+'</small><div class="windows">'+ws.map(meter).join("")+'</div>').join("") || "—"
+}
+function tag(t) {
+  const text = [t.detail,t.model,t.until && "至 "+date(t.until)].filter(Boolean).join(" · ")
+  return '<span class="tag '+esc(t.tone)+'" title="'+esc(text)+'">'+esc(t.label)+'</span>'
+}
+function details(a) {
+  const ws = windowsOf(a).map(w => {
+    const start = w.span && w.resetsAt ? date(Date.parse(w.resetsAt)-w.span*1000) : ""
+    const end = w.resetsAt ? '<small>'+start+' — '+date(w.resetsAt)+'</small><small data-reset="'+esc(w.resetsAt)+'">'+countdown(w.resetsAt)+'</small>' : ""
+    return '<hr><div class="pair"><strong>'+esc([w.pool,w.model,w.name].filter(Boolean).join(" · "))+'</strong>'+meter(w)+'</div>'+end+
+      (current(w) ? "剩余 "+(100-w.used).toFixed(1)+"%" : esc(w.display || "暂无有效读数"))
+  }).join("")
+  const stats = a.usage.map(u => '<tr><td>'+hours(u.hours)+'</td>'+
+    [u.calls,u.success,u.errors,u.input,u.output,u.input+u.output,u.cacheRead].map(v => '<td>'+number(v)+'</td>').join("")+'</tr>').join("")
+  return '<tr><td class="details" colspan="9"><strong>'+esc(a.user)+'</strong> · '+esc(a.plan || "未知套餐")+
+    (a.until ? " · 套餐到期 "+date(a.until) : "")+" · 最近使用 "+date(a.lastUsed)+
+    '<p>账号默认代理 · '+esc([a.proxy.name,a.proxy.url,a.proxy.source].filter(Boolean).join(" · "))+'</p>'+
+    a.tags.map(t => '<p>'+tag(t)+' '+esc([t.model,t.detail,t.until && "至 "+date(t.until)].filter(Boolean).join(" · "))+'</p>').join("")+
+    '<div class="grid"><div><strong>官方额度</strong> · 更新于 '+date(a.asOf)+(ws || "<p>尚无额度窗口</p>")+'</div>'+
+    '<div><strong>本地网关用量</strong><table><tr><th>窗口</th><th>请求</th><th>成功</th><th>失败</th><th>输入</th><th>输出</th><th>总 Token</th><th>缓存读取</th></tr>'+stats+'</table></div></div></td></tr>'
+}
+function accountRow(a) {
+  const id = esc(a.id), checked = selected.has(a.id), open = openRows.has(a.id), u = usageOf(a)
+  return '<tr data-id="'+id+'" class="'+(checked?"checked":"")+'"><td><input type="checkbox" aria-label="选择 '+esc(a.user)+'" '+(checked?"checked":"")+'></td>'+
+    '<td><button class="expand" data-action="expand" aria-expanded="'+open+'"><span title="'+esc(a.user)+'">'+esc(a.name || a.user)+'</span></button>'+
+    (a.name && a.name!==a.user ? '<small class="clip">'+esc(a.user)+'</small>' : "")+'<small>'+esc(a.plan || "—")+'</small></td>'+
+    '<td><div class="tags">'+a.tags.map(tag).join("")+'</div></td><td><span class="clip">'+esc(a.proxy.name)+'</span><small class="clip" title="'+esc(a.proxy.url)+'">'+esc(a.proxy.url || a.proxy.source)+'</small></td>'+
+    '<td>'+quota(a)+'</td><td>'+(u ? number(u.calls)+" 次 · "+number(u.errors)+' 失败<small>'+countWords(u.input+u.output)+' Token</small>' : "—")+'</td>'+
+    '<td data-lane="'+id+'"></td><td title="'+date(a.lastUsed)+'">'+ago(a.lastUsed)+'</td>'+
+    '<td class="actions"><button data-action="refresh" title="读取此账号的官方额度" '+(refreshing.has(a.id)?"disabled":"")+'>'+(refreshing.has(a.id)?"读取中":"刷新")+'</button>'+
+    '<button data-action="proxy">代理</button><button data-action="'+(a.on?'off" class="danger':'on')+'" '+(state.admin?"":'disabled title="需配置本机 Admin 密钥"')+'>'+(a.on?"停用":"启用")+'</button></td></tr>'+(open ? details(a) : "")
+}
+function proxyRow(p) {
+  const matches = state.accounts.filter(a => a.proxy.name === p.name)
+  return '<tr><td><strong>'+esc(p.name)+'</strong></td><td>'+esc(p.url)+'</td><td>'+number(p.uses)+'</td><td><button data-proxy="'+esc(p.name)+'">'+matches.length+' 个账号 →</button></td></tr>'
+}
+function drawLanes() {
+  if ($("active")) $("active").textContent = lanes ? state.accounts.reduce((n,a) => n + (lanes[a.id]?.busy || 0),0) : "—"
+  for (const cell of $("rows").querySelectorAll("[data-lane]")) {
+    const id = cell.dataset.lane, lane = lanes?.[id]
+    const limit = lane?.limit ?? state.accounts.find(a => a.id===id)?.limit
+    cell.innerHTML = (lanes ? number(lane?.busy ?? 0) : "—")+" / "+(limit===0 ? "∞" : number(limit))+(lane?.waiting ? "<small>排队 "+number(lane.waiting)+"</small>" : "")
+  }
+}
+function drawSelection() {
+  const visible = [...$("rows").querySelectorAll("tr[data-id]")]
+  const n = visible.filter(row => selected.has(row.dataset.id)).length
+  $("check").disabled = !visible.length
+  $("check").checked = n > 0 && n === visible.length
+  $("check").indeterminate = n > 0 && n < visible.length
+  $("batch").hidden = !selected.size || proxyPage
+  $("selected").textContent = "已选 "+selected.size+" 项"
+  $("all").textContent = "选择全部筛选结果（"+filtered.length+"）"
+  for (const action of ["on","off"]) $("batch").querySelector('[data-action="'+action+'"]').disabled = !state.admin
+}
+function draw(reset = false) {
+  if (reset) page = 1
+  filtered = filterRows()
+  const size = Number($("size").value), pages = Math.ceil(filtered.length / size) || 1
+  page = Math.min(page,pages)
+  const rows = filtered.slice((page-1)*size,page*size)
+  const focus = document.activeElement, row = focus.closest("tr[data-id]")
+  const scroll = document.querySelector(".scroll"), top = scroll.scrollTop, left = scroll.scrollLeft
+  $("rows").innerHTML = rows.map(proxyPage ? proxyRow : accountRow).join("") ||
+    '<tr><td class="empty" colspan="'+(proxyPage?4:9)+'">'+(readError ? "暂时无法读取数据" : state.accounts.length || proxyPage ? "没有匹配的记录" : "未发现 agy-cli 账号")+'</td></tr>'
+  if (row && !reset) {
+    const target = [...$("rows").querySelectorAll("tr[data-id]")].find(tr => tr.dataset.id === row.dataset.id)
+    target?.querySelector(focus.dataset.action ? '[data-action="'+focus.dataset.action+'"]' : "input")?.focus({preventScroll:true})
+  }
+  $("count").textContent = "共 "+filtered.length+" 项"
+  $("page").textContent = page+" / "+pages
+  $("prev").disabled = page===1
+  $("next").disabled = page===pages
+  drawSelection()
+  drawLanes()
+  scroll.scrollTop = reset ? 0 : top
+  scroll.scrollLeft = left
+}
+
+function warnings() {
+  $("warning").textContent = [...new Set([readError,...state.warnings,!lanes && lastRead && "实时并发暂不可用。"].filter(Boolean))].join("\n")
+}
+async function reload() {
+  if (loading) { pending = true; return }
+  loading = $("reload").disabled = true
+  try {
+    state = await api("state")
+    const ids = new Set(state.accounts.map(a => a.id))
+    for (const set of [selected,openRows]) for (const id of set) if (!ids.has(id)) set.delete(id)
+    choices()
+    overview()
+    readError = ""
+    lastRead = new Date().toLocaleTimeString("zh-CN",{hour12:false})
+    $("updated").textContent = "更新于 "+lastRead
+    draw()
+    poll()
+  } catch (e) { readError = e.message; if (!lastRead) draw() }
+  finally {
+    loading = $("reload").disabled = false
+    warnings()
+    if (pending) { pending = false; reload() }
+  }
+}
+let updatingUsage = false
+async function updateUsage() {
+  if (updatingUsage || loading || proxyPage || document.hidden || modal.open || !state.accounts.length) return
+  updatingUsage = true
+  const original = state
+  try {
+    const {stats} = await api("usage")
+    if (state !== original || proxyPage || modal.open) return
+    let changed = false
+    for (const a of state.accounts) {
+      const update = stats[a.id]
+      if (!update || (a.lastUsed===update.lastUsed && JSON.stringify(a.usage)===JSON.stringify(update.usage))) continue
+      a.lastUsed = update.lastUsed
+      a.usage = update.usage
+      changed = true
+    }
+    if (changed) draw()
+  } catch {
+    $("updated").textContent = "用量读取失败 · 上次更新 "+lastRead
+  } finally { updatingUsage = false }
+}
+
+let polling = false
+async function poll() {
+  if (polling || document.hidden || proxyPage) return
+  polling = true
+  try { lanes = (await api("lanes")).lanes } catch { lanes = null }
+  finally {
+    polling = false
+    warnings()
+    if (($("sort").value==="busy" || $("status").value==="in-flight") && !$("modal").open) draw()
+    else drawLanes()
+  }
+}
+function resetFilters() {
+  for (const id of ["query","status","pool","plan","proxy","sort"]) $(id).value = ""
+  $("direction").disabled = true
+  metric = ""
+  selected.clear()
+  overview()
+  draw(true)
+}
+function navigate(proxies) {
+  proxyPage = proxies
+  $("accounts").setAttribute("aria-pressed",String(!proxies))
+  $("proxies").setAttribute("aria-pressed",String(proxies))
+  for (const id of ["metrics","status","proxy","plan","pool","sort","direction","head"]) $(id).hidden = proxies
+  $("upload").hidden = $("proxyHead").hidden = !proxies
+  $("query").placeholder = proxies ? "搜索代理名称或地址" : "搜索邮箱、别名、代理名称或地址"
+  $("note").textContent = proxies ? "命名代理由 Magpie 共用。导入更新名称后，已有绑定继续使用相同的代理 ID。" :
+    "点击账号查看全部窗口及本地用量。列表刷新只读取已有数据，行内刷新会向 agy 请求该账号的额度。"
+  resetFilters()
+  if (!proxies && lastRead) poll()
+}
+
+// Every edit owns the revision that was on screen when it was opened.
+const modal = $("modal")
+function dialog(title, html, label, submit) {
+  $("title").textContent = title
+  $("body").innerHTML = html
+  $("problem").textContent = ""
+  $("commit").hidden = !submit
+  $("commit").textContent = label
+  $("close").textContent = submit ? "取消" : "关闭"
+  $("commit").onclick = submit && (async () => {
+    $("commit").disabled = $("close").disabled = true
+    $("problem").textContent = ""
+    try { await submit() }
+    catch (e) { $("problem").textContent = e.message }
+    finally { $("commit").disabled = $("close").disabled = false }
+  })
+  if (!modal.open) modal.showModal()
+}
+modal.oncancel = e => { if ($("close").disabled) e.preventDefault() }
+$("close").onclick = () => modal.close()
+modal.onclose = () => { $("commit").onclick = null; $("body").replaceChildren() }
+function edit(action, accounts) {
+  const {revision,proxies} = state
+  const ids = accounts.map(a => a.id)
+  if (!ids.length) return
+  const preview = '<div class="preview">'+accounts.map(a => '<div class="line"><b>'+esc(a.user)+'</b><span>'+esc(a.proxy.name)+'</span><span>'+(a.on?"已启用":"已停用")+'</span></div>').join("")+'</div>'
+  if (action==="proxy") {
+    dialog("设置账号默认代理 · "+ids.length+" 项", preview+
+      '<input id="find" placeholder="查找代理名称或地址" aria-label="查找代理"><select id="pick" aria-label="选择代理"></select>'+
+      '<input id="custom" type="password" autocomplete="new-password" placeholder="自定义代理 URL" hidden>'+
+      '<small>模型专属配置优先。已有进程可能继续使用原代理。</small>', "确认设置", async () => {
+        const choice = $("pick").value
+        if (choice==="none" || !$("pick").selectedOptions.length) throw new Error("请选择目标代理")
+        if (choice==="custom" && !$("custom").value.trim()) throw new Error("请输入代理 URL")
+        const {count} = await api("proxy",{ids,revision,choice:choice==="custom"?$("custom").value.trim():choice})
+        modal.close()
+        notify("已更新 "+count+" 个账号的代理配置，跳过 "+(ids.length-count)+" 个未变更账号")
+        selected.clear()
+        reload()
+      })
+    $("pick").onchange = () => { $("custom").hidden = $("pick").value !== "custom" }
+    $("find").oninput = () => {
+      const q = lower($("find").value.trim())
+      $("pick").innerHTML = '<option value="none" selected disabled>选择目标代理</option>'+(!q ? '<option value="">继承供应商代理</option><option value="direct">直连</option><option value="custom">自定义代理地址</option>' : "") +
+        proxies.filter(p => lower(p.name+" "+p.url).includes(q)).map(p => '<option value="@'+esc(p.id)+'">'+esc(p.name+" · "+p.url)+'</option>').join("")
+      $("pick").onchange()
+    }
+    $("find").oninput()
+  } else {
+    const on = action==="on", title = on ? "启用" : "停用"
+    dialog(title+"账号 · "+ids.length+" 项",preview+"<p>仅更改所列账号的启停状态，Magpie 可能相应调整首选账号及关联模型。</p>", "确认"+title, async () => {
+      const {results} = await api("toggle",{ids,revision,on})
+      const lines = results.map(r => '<p>'+esc(accounts.find(a => a.id===r.id)?.user)+" · "+(r.ok?"成功":esc(r.error || "未完成"))+"</p>").join("")
+      dialog("操作结果",lines,"",null)
+      selected.clear()
+      reload()
+    })
+  }
+}
+async function refresh(a) {
+  refreshing.add(a.id)
+  draw()
+  try { await api("refresh",{id:a.id}); notify("已请求更新 "+a.user+" 的额度") }
+  catch (e) { notify(e.message) }
+  finally { refreshing.delete(a.id); await reload(); draw() }
+}
+
+// Send only the proxy fields. Exported proxy_key can contain credentials.
+async function upload(file) {
+  if (!file) return
+  if (file.size > 8*1024*1024) return notify("文件过大，请分批导出")
+  let data
+  try { data = JSON.parse(await file.text()) } catch { return notify("无法解析 JSON 文件") }
+  if (!Array.isArray(data?.proxies)) return notify("未找到 proxies 数组")
+  const proxies = data.proxies.map(p => {
+    const {name,protocol,host,port,username,password,status,expires_at,fallback_mode,backup_proxy_name,backup_proxy_id,expiry_warn_days} = p || {}
+    return {name,protocol,host,port,username,password,status,expires_at,fallback_mode,backup_proxy_name,backup_proxy_id,expiry_warn_days}
+  })
+  await preview({proxies,type:data.type,version:data.version})
+}
+async function preview(payload) {
+  const {rows,revision} = await api("preview",{payload})
+  const names = {add:"新增",rename:"更名",reuse:"复用",skip:"跳过",error:"冲突或错误"}
+  const summary = Object.entries(names).map(([k,v]) => v+" "+rows.filter(r => r.action===k).length).join(" · ")
+  const lines = rows.map(r => '<div class="line"><input aria-label="选择代理" type="checkbox" value="'+r.index+'" '+(["add","rename"].includes(r.action)?"checked":"disabled")+'>'+
+    '<div><input data-index="'+r.index+'" aria-label="导入名称" value="'+esc(r.name)+'"><small>'+esc(r.url)+'</small></div>'+
+    '<div>'+esc(names[r.action])+" · "+number(r.uses || 0)+" 个引用<small>"+esc(r.reason)+'</small></div></div>').join("")
+  dialog("导入 sub2api 代理",'<strong>'+summary+'</strong><div id="imports" class="preview">'+lines+'</div><p>仅导入代理连接信息。忽略账号及备用路由。修改名称后请重新预览。</p>',"确认导入",async () => {
+    if (dirty) return preview(payload)
+    const indices = [...$("imports").querySelectorAll("input:checked")].map(el => Number(el.value))
+    if (!indices.length) throw new Error("没有选中可导入的代理")
+    const result = await api("import",{payload,revision,indices})
+    modal.close()
+    notify("已更新 "+result.count+" 项代理")
+    reload()
+  })
+  let dirty = false
+  $("imports").oninput = event => {
+    const i = event.target.dataset.index
+    if (i===undefined) return
+    payload.proxies[i].name = event.target.value
+    dirty = true
+    $("commit").textContent = "重新预览"
+  }
+}
+
+$("metrics").onclick = event => {
+  const button = event.target.closest("button")
+  if (!button) return
+  resetFilters()
+  metric = button.dataset.metric
+  overview()
+  draw(true)
+}
+$("accounts").onclick = () => navigate(false)
+$("proxies").onclick = () => navigate(true)
+$("reload").onclick = () => { reload(); poll() }
+$("clear").onclick = resetFilters
+$("query").oninput = () => { selected.clear(); draw(true) }
+for (const id of ["status","proxy","plan","pool","size","period","sort"]) $(id).onchange = () => {
+  if (["status","proxy","plan","pool"].includes(id)) selected.clear()
+  $("direction").disabled = !$("sort").value
+  draw(true)
+}
+$("direction").onclick = () => {
+  descending = !descending
+  $("direction").textContent = descending ? "↓" : "↑"
+  $("direction").setAttribute("aria-label", descending ? "降序" : "升序")
+  draw(true)
+}
+for (const id of ["prev","next"]) $(id).onclick = () => {
+  page += id==="next" ? 1 : -1
+  draw()
+  document.querySelector(".scroll").scrollTop = 0
+}
+$("rows").onclick = event => {
+  const button = event.target.closest("button")
+  if (!button) return
+  if (button.dataset.proxy) {
+    navigate(false)
+    $("proxy").value = button.dataset.proxy
+    return draw(true)
+  }
+  const id = button.closest("tr").dataset.id, action = button.dataset.action
+  const account = state.accounts.find(a => a.id===id)
+  if (!account) return
+  if (action==="expand") {
+    if (openRows.has(id)) openRows.delete(id)
+    else openRows.add(id)
+    draw()
+  } else if (action==="refresh") refresh(account)
+  else edit(action,[account])
+}
+$("rows").onchange = event => {
+  const row = event.target.closest("tr")
+  if (event.target.checked) selected.add(row.dataset.id)
+  else selected.delete(row.dataset.id)
+  row.classList.toggle("checked",event.target.checked)
+  drawSelection()
+}
+$("check").onchange = () => {
+  for (const row of $("rows").querySelectorAll("tr[data-id]")) {
+    if ($("check").checked) selected.add(row.dataset.id)
+    else selected.delete(row.dataset.id)
+  }
+  draw()
+}
+$("all").onclick = () => { filtered.forEach(a => selected.add(a.id)); draw() }
+$("cancel").onclick = () => { selected.clear(); draw() }
+$("batch").onclick = event => {
+  if (event.target.dataset.action) edit(event.target.dataset.action,state.accounts.filter(a => selected.has(a.id)))
+}
+$("upload").onclick = () => $("file").click()
+$("file").onchange = async () => {
+  const file = $("file").files[0]
+  $("file").value = ""
+  $("upload").disabled = true
+  try { await upload(file) } catch (e) { notify(e.message) }
+  finally { $("upload").disabled = false }
+}
+setInterval(() => {
+  if (!document.hidden) for (const t of document.querySelectorAll("[data-reset]")) t.textContent = countdown(t.dataset.reset)
+},1000)
+setInterval(poll,3000)
+setInterval(updateUsage,5000)
+setInterval(() => { if (!document.hidden && !modal.open) reload() },30000)
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !modal.open) { reload(); poll() }
+})
+navigate(false)
+$("rows").innerHTML = '<tr><td colspan="9" class="empty">正在读取数据…</td></tr>'
+reload()

@@ -1,0 +1,25 @@
+{
+  "name": "agy-grace-plugin",
+  "version": "0.1.0",
+  "description": "Linux Magpie Web tools for agy-cli accounts, quota windows, usage and named proxies",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": ["index.mjs", "server.mjs", "core", "modules", "page", "static", "README.md"],
+  "keywords": ["magpie-page", "magpie-plugin", "agy-cli"],
+  "scripts": { "test": "bun test tests" },
+  "magpie": {
+    "name": "agy grace plugin",
+    "summary": {
+      "zh": "在 Linux Magpie Web 中管理现有 agy-cli 账号、额度和并发，支持导入 sub2api 命名代理。",
+      "en": "Manage existing agy-cli accounts, usage, quotas and named proxies in Magpie Web on Linux."
+    },
+    "page": {
+      "file": "page/index.html",
+      "title": "agy grace plugin",
+      "icon": "page/icon.svg",
+      "service": { "port": 3487, "option": "port" }
+    },
+    "options": { "port": 3487 },
+    "permissions": []
+  }
+}

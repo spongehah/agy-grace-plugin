@@ -67,6 +67,17 @@
         <button data-action="off">停用</button>
         <button id="cancel">取消选择</button>
       </div>
+      <section id="refreshTask" aria-label="批量刷新额度" hidden>
+        <div class="bar">
+          <strong id="refreshState"></strong>
+          <progress id="refreshProgress" aria-label="额度刷新进度"></progress>
+          <span id="refreshSummary" role="status"></span>
+          <span class="spacer"></span>
+          <button id="refreshDetails" aria-controls="refreshResults" aria-expanded="false">查看明细</button>
+          <button id="stopRefresh" class="danger">停止后续刷新</button>
+        </div>
+        <div id="refreshResults" hidden></div>
+      </section>
       <div id="probeBar" class="bar" hidden>
         <button id="probeAll">全选筛选结果</button>
         <button id="probeClear" hidden>取消选择</button>

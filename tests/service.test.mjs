@@ -192,6 +192,106 @@ test("quota refresh reports only the selected account's newer reading", () => fi
   assert.equal((await manager.refresh({ id: "1" })).outcome, "failed")
 }))
 
+const batchIDs = size => Array.from({ length: size }, (_, i) => String(i))
+
+async function waitForBatch(manager, ready) {
+  const deadline = Date.now() + 3000
+  do {
+    const { job } = await manager.refreshbatch()
+    if (ready(job)) return job
+    await new Promise(resolve => setTimeout(resolve, 5))
+  } while (Date.now() < deadline)
+  assert.fail("quota batch did not reach the expected state")
+}
+
+// Hold the first gateway calls until the test has observed the queue. Always
+// drain the background workers before the fixture removes the login files.
+async function heldBatch({ manager, gateway, calls }, options, inspect, answer = () => ({})) {
+  let release
+  const hold = new Promise(resolve => { release = resolve })
+  gateway.refresh = async (_, user) => {
+    calls.push(user)
+    await hold
+    return answer(user)
+  }
+  const { job } = await manager.refreshbatch(options)
+  let finished
+  try {
+    assert.equal(typeof job.id, "string")
+    assert.ok(job.id && job.running && !job.stopping)
+    assert.equal(job.concurrency, options.concurrency ?? Math.min(4, options.ids.length))
+    const active = await waitForBatch(manager, () => calls.length >= job.concurrency)
+    assert.equal(active.id, job.id)
+    assert.equal(calls.length, job.concurrency)
+    assert.equal(active.items.filter(item => item.outcome === "running").length, job.concurrency)
+    assert.equal(active.items.filter(item => item.outcome === "queued").length, options.ids.length - job.concurrency)
+    await inspect?.(active)
+  } finally {
+    release()
+    finished = await waitForBatch(manager, current => !current.running)
+  }
+  return finished
+}
+
+test("quota batches reject competing refreshes and stop only work still queued", () => fixture(async context => {
+  const { manager, calls } = context
+  assert.deepEqual(await manager.refreshbatch(), { job: null })
+  const ids = batchIDs(8)
+  const finished = await heldBatch(context, { ids, concurrency: 2 }, async active => {
+    const item = active.items.find(row => row.outcome === "running")
+    await assert.rejects(manager.refreshbatch({ ids }), { status: 409 })
+    await assert.rejects(manager.refresh({ id: item.id }), { status: 409 })
+    await assert.rejects(manager.stoprefresh({ id: active.id + "-stale" }), { status: 409 })
+    const { job } = await manager.stoprefresh({ id: active.id })
+    assert.ok(job.running && job.stopping)
+  })
+  assert.equal(calls.length, 2)
+  for (const item of finished.items) {
+    assert.equal(item.outcome, calls.includes(item.user) ? "unchanged" : "skipped")
+  }
+  assert.deepEqual((await manager.refreshbatch()).job, finished)
+}, 8))
+
+test("quota workers recheck the queued identity and isolate and redact failures", () => fixture(async context => {
+  const { calls, load, save } = context
+  let replaced
+  const finished = await heldBatch(context, { ids: batchIDs(8), concurrency: 2 }, async active => {
+    replaced = active.items.find(item => item.outcome === "queued")
+    const logins = await load("logins")
+    logins.find(row => row.id === replaced.id).user = "replacement@x"
+    await save("logins", logins)
+    await save("quotas", { ["agy-cli/" + calls[1].toLowerCase()]: {
+      at: "2026-12-17T09:01:00Z", quota: { windows: [{ name: "5 hours", used: 10 }] },
+    } })
+  }, user => {
+    if (user === calls[0]) throw new Error("private-upstream-error")
+  })
+  assert.equal(calls.length, 7)
+  assert.equal(new Set(calls).size, 7)
+  assert.ok(!calls.includes("replacement@x") && !calls.includes(replaced.user))
+  const byUser = new Map(finished.items.map(item => [item.user, item.outcome]))
+  assert.equal(byUser.get(replaced.user), "failed")
+  assert.equal(byUser.get(calls[0]), "failed")
+  assert.equal(byUser.get(calls[1]), "updated")
+  assert.ok(calls.slice(2).every(user => byUser.get(user) === "unchanged"))
+  assert.doesNotMatch(JSON.stringify(finished), /private-|hidden|replacement@x/)
+}, 8))
+
+test("quota concurrency defaults to four and supports the whole selection above 32", () => fixture(async context => {
+  const { manager, calls } = context
+  const ids = batchIDs(40)
+  for (const concurrency of [0, -1, 1.5, "2", ids.length + 1]) {
+    await assert.rejects(manager.refreshbatch({ ids, concurrency }), { status: 400 })
+  }
+  assert.equal(calls.length, 0)
+  for (const options of [{ ids: ids.slice(0, 2) }, { ids }, { ids, concurrency: 40 }]) {
+    calls.length = 0
+    const finished = await heldBatch(context, options)
+    assert.equal(new Set(calls).size, options.ids.length)
+    assert.ok(finished.items.every(item => item.outcome === "unchanged"))
+  }
+}, 40))
+
 test("only a paired frame can call explicit service routes", async () => {
   const key = "f".repeat(64)
   const serve = handler({ state: () => ({ accounts: [] }) }, key, 3487)

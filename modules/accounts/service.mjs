@@ -4,6 +4,7 @@ import { accountStatus } from "./status.mjs"
 import { periods } from "../../core/periods.mjs"
 import { createUsageReader, emptyUsage } from "./usage.mjs"
 import { connectionTests } from "./connection.mjs"
+import { groupedRead, quotaRefresh } from "./refresh.mjs"
 import { createEnrollment } from "../onboarding/enrollment.mjs"
 import { createProbe, listProxies, previewImport, applyImport, saveProxy, deleteProxies } from "../proxies/service.mjs"
 
@@ -76,7 +77,8 @@ function accountProxy(provider, key, settings, proxies) {
 
 function selected(state, ids) {
   if (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length) throw problem("请选择账号")
-  const byId = new Map(state.rows.map(l => [l.id, l]))
+  // Concurrent workers can resolve multiple queued IDs from the same snapshot.
+  const byId = state.byId ??= new Map(state.rows.map(l => [l.id, l]))
   return ids.map(id => {
     const login = byId.get(id)
     if (!login) throw stale()
@@ -270,32 +272,39 @@ export function createManager(store, gateway, directory) {
     }, snap.dependencies)
   }
 
-  async function quotaReading(provider, key) {
+  const quotaFiles = groupedRead(async () => {
     const [quotas, misses] = await Promise.all([store.read("quotas.json"), store.read("quota-misses.json")])
-    const entry = quotas.value?.[provider + "/" + key]
-    const miss = misses.value?.[provider + "|" + key]?.at(-1)
+    return { quotas: quotas.value, misses: misses.value }
+  })
+  async function quotaReading(provider, key) {
+    const { quotas, misses } = await quotaFiles()
+    const entry = quotas?.[provider + "/" + key]
+    const miss = misses?.[provider + "|" + key]?.at(-1)
     return { at: entry?.quota?.windows?.length ? Date.parse(entry.at) || 0 : 0,
       failure: miss?.why ? digest([miss.to, miss.why]) : null }
   }
 
-  async function refresh({ id }) {
-    const snap = await snapshot()
-    const [login] = selected(snap, [id])
+  async function readQuota(provider, login) {
     // A rate-limited request can return HTTP 200 without a fresh reading.
-    const before = await quotaReading(snap.provider.id, login.key)
-    const result = await gateway.refresh(snap.provider.id, login.user)
-    const after = await quotaReading(snap.provider.id, login.key)
+    const before = await quotaReading(provider, login.key)
+    const result = await gateway.refresh(provider, login.user)
+    const after = await quotaReading(provider, login.key)
     const failed = result?.failed || (after.failure && after.failure !== before.failure)
     const outcome = after.at > before.at ? "updated" : failed ? "failed" : "unchanged"
     return { ok: outcome !== "failed", outcome }
   }
 
+  const refreshSnapshot = groupedRead(snapshot)
+  const refresh = quotaRefresh(async ids => {
+    const snap = await refreshSnapshot()
+    return { provider: snap.provider.id, logins: selected(snap, ids) }
+  }, readQuota)
   const tests = connectionTests(gateway, async ids => {
     const snap = await snapshot()
     return { provider: snap.provider.id, logins: selected(snap, ids) }
   })
   const enrollment = createEnrollment(snapshot, config, assignProxy, writeProxies)
-  return { state, lanes, costs, usage: stats, refresh, ...tests, enrollment, probe: createProbe(store),
+  return { state, lanes, costs, usage: stats, ...refresh, ...tests, enrollment, probe: createProbe(store),
     hasAdmin: () => gateway.hasAdmin(), admin: ({ key }) => gateway.configure(key),
     saveproxy: data => editProxies(data, false), deleteproxies: data => editProxies(data, true),
     preview: data => imports(data, false), import: data => imports(data, true),

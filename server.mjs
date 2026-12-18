@@ -6,7 +6,7 @@ import { checkPort, serviceProof } from "./core/port.mjs"
 
 const routes = new Set(["GET state", "GET lanes", "GET usage", "GET costs", "GET onboarding", "POST onboarding", "POST proxy", "POST probe", "POST preview", "POST import",
   "POST toggle", "POST refresh", "POST admin", "POST testmodels", "POST testaccount", "POST saveproxy", "POST deleteproxies",
-  "GET settings", "POST settings", "POST checkport"])
+  "GET settings", "POST settings", "POST checkport", "POST refreshbatch", "GET refreshbatch", "POST stoprefresh"])
 const types = { "index.html": "text/html", "app.css": "text/css", "app.js": "text/javascript", "account-test.js": "text/javascript",
   "port.js": "text/javascript", "settings.js": "text/javascript" }
 // Pin the UI to this loaded handler even if Git updates its files in place.

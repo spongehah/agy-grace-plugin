@@ -248,7 +248,7 @@ function accountRow(a) {
     '<td data-lane="'+id+'"></td><td>'+(joined ? joined.toLocaleDateString("zh-CN")+'<small>'+joined.toLocaleTimeString("zh-CN",{hour12:false})+'</small>' : "—")+'</td>'+
     '<td title="'+date(a.lastUsed)+'">'+ago(a.lastUsed)+'</td>'+
     '<td class="actions"><button data-action="test" title="测试此账号的模型连接">测试</button>'+
-    '<button data-action="refresh" title="读取此账号的官方额度" '+(refreshing.has(a.id)?"disabled":"")+'>'+(refreshing.has(a.id)?"读取中":"刷新")+'</button>'+
+    '<button data-action="refresh" title="读取此账号的官方额度">刷新</button>'+
     '<button data-action="proxy">代理</button><button data-action="'+(a.on?'off" class="danger':'on')+'" '+(state.admin?"":'disabled title="需配置本机 Admin 密钥"')+'>'+(a.on?"停用":"启用")+'</button></td></tr>'+(open ? details(a) : "")
 }
 // A saved proxy ID survives edits. Scope selections and readings to its current connection.
@@ -372,6 +372,8 @@ function drawLanes() {
 }
 let dragging = false
 function drawSelection() {
+  // A later selection, even of the same account, belongs to the user.
+  if (batchSelection) for (const id of batchSelection) if (!selected.has(id)) batchSelection.delete(id)
   const visible = [...$("rows").querySelectorAll("tr[data-id]")]
   const n = visible.filter(row => selected.has(row.dataset.id)).length
   $("check").disabled = !visible.length
@@ -382,6 +384,7 @@ function drawSelection() {
   $("selected").textContent = "已选 "+selected.size+" 项"
   $("all").textContent = "选择全部筛选结果（"+filtered.length+"）"
   for (const action of ["on","off"]) $("batch").querySelector('[data-action="'+action+'"]').disabled = !state.admin
+  if (!dragging) drawRefreshButtons()
 }
 function draw(reset = false) {
   if (dragging) return
@@ -495,7 +498,7 @@ function navigate(proxies) {
   $("note").textContent = proxies ? "测试通过代理访问 Cloudflare，悬停在国家或地区上可查看出口 IP。命名代理由 Magpie 共用，更名不影响原有绑定。" :
     "在账号行空白处上下拖动可批量勾选，从已选行拖动可取消勾选。点击账号查看明细，行内刷新会向 agy 请求该账号的额度。"
   resetFilters()
-  if (!proxies && lastRead) poll()
+  if (!proxies && lastRead) { poll(); drawRefreshResults() }
 }
 
 // Every edit owns the revision that was on screen when it was opened.
@@ -528,8 +531,10 @@ function edit(action, accounts) {
   const preview = '<div class="preview">'+accounts.map(a => '<div class="line"><b>'+esc(a.user)+'</b><span>'+esc(a.proxy.name)+'</span><span>'+(a.on?"已启用":"已停用")+'</span></div>').join("")+'</div>'
   if (action==="refresh") {
     dialog("批量刷新额度 · "+ids.length+" 项", preview+
-      "<p>按上述顺序逐个读取所选账号的所有官方额度窗口。近期已刷新过的账号可能沿用缓存。</p>",
-      "开始刷新", () => refreshBatch(accounts))
+      '<label>并发数<input id="refreshConcurrency" type="number" required min="1" max="'+ids.length+'" value="'+Math.min(4,ids.length)+'"></label>'+
+      '<small>并发数控制同时提交给 Magpie 的请求数。agy-cli 可能排队读取，并发过高容易超时。</small>'+
+      '<p>关闭页面后任务会在后台继续运行，重启插件宿主会中断任务。</p>',
+      "开始刷新", () => refreshBatch(ids))
   } else if (action==="proxy") {
     dialog("设置账号默认代理 · "+ids.length+" 项", preview+
       '<input id="find" placeholder="查找代理名称或地址" aria-label="查找代理"><select id="pick" aria-label="选择代理"></select>'+
@@ -563,7 +568,10 @@ function edit(action, accounts) {
     })
   }
 }
-const refreshLabels = { updated:"已更新", unchanged:"未取得新读数", failed:"读取失败" }
+const refreshLabels = { queued:"排队中", running:"读取中", updated:"已更新", unchanged:"未取得新读数", failed:"读取失败", skipped:"已跳过" }
+const batchOutcomes = new Map()
+let batchJob, batchSelection, batchTimer, batchVersion = 0, stopping = false
+
 async function refreshOne(a) {
   refreshing.add(a.id)
   try {
@@ -579,40 +587,116 @@ async function refresh(a) {
   finally { await reload(); draw() }
 }
 
-// Separate requests let the user stop between accounts without cancelling an in-flight read.
-async function refreshBatch(accounts) {
-  let stopped = false
-  const counts = { updated:0, unchanged:0, failed:0 }
-  $("commit").hidden = true
-  $("body").innerHTML = '<p id="progress"></p><div class="preview" id="results"></div><button id="stopRefresh">当前账号完成后停止</button>'
-  $("stopRefresh").onclick = () => {
-    stopped = true
-    $("stopRefresh").disabled = true
-    $("stopRefresh").textContent = "正在等待当前账号完成…"
+// Progress lives on the server. Update visible controls without replacing the table.
+function drawRefreshButtons() {
+  $("refreshTask").hidden = proxyPage || !batchJob
+  if (proxyPage) return
+  const button = $("batch").querySelector('[data-action="refresh"]')
+  const overlap = [...selected].some(id => refreshing.has(id))
+  button.disabled = !!batchJob?.running || overlap
+  button.title = batchJob?.running ? "已有批量任务正在进行" : overlap ? "所选账号正在单独刷新" : ""
+  for (const row of $("rows").querySelectorAll("tr[data-id]")) {
+    const id = row.dataset.id, action = row.querySelector('[data-action="refresh"]')
+    const status = refreshing.has(id) ? "running" : batchOutcomes.get(id)
+    action.disabled = status === "running" || status === "queued"
+    action.textContent = action.disabled ? refreshLabels[status] : "刷新"
   }
-  const results = $("results")
-  for (const [index, a] of accounts.entries()) {
-    if (stopped) break
-    $("progress").textContent = "正在刷新 "+(index+1)+" / "+accounts.length+" · "+a.user
-    let outcome = "unchanged", reason = ""
-    if (refreshing.has(a.id)) reason = "正在单独刷新"
-    else {
-      try { outcome = await refreshOne(a) }
-      catch (e) { outcome = "failed"; reason = e.message }
+}
+function drawRefreshResults() {
+  if (!batchJob || $("refreshResults").hidden || proxyPage) return
+  const tones = {updated:"ok", failed:"bad", running:"info", unchanged:"warn"}
+  $("refreshResults").innerHTML = batchJob.items.map(item =>
+    '<div class="pair"><span class="tag '+(tones[item.outcome] || "")+'">'+refreshLabels[item.outcome]+'</span>'+
+    '<span>'+esc(item.user)+'</span><span class="muted">'+esc(item.error)+'</span></div>').join("")
+}
+function showBatch(job, started = false) {
+  const previous = batchJob
+  if (job?.id !== previous?.id) {
+    batchSelection = started ? new Set(job.items.map(item => item.id)) : null
+    $("refreshResults").hidden = true
+    $("refreshDetails").setAttribute("aria-expanded","false")
+    $("refreshDetails").textContent = "查看明细"
+  }
+  batchJob = job
+  batchOutcomes.clear()
+  if (job) {
+    const counts = {updated:0,unchanged:0,failed:0,skipped:0,queued:0,running:0}
+    for (const item of job.items) {
+      batchOutcomes.set(item.id,item.outcome)
+      counts[item.outcome]++
     }
-    counts[outcome]++
-    const line = document.createElement("p")
-    line.textContent = a.user+" · "+refreshLabels[outcome]+(reason ? " · "+reason : "")
-    results.append(line)
-    results.scrollTop = results.scrollHeight
-    if (outcome === "updated") selected.delete(a.id)
+    const total = job.items.length, done = total-counts.queued-counts.running
+    $("refreshProgress").max = total
+    $("refreshProgress").value = done
+    $("refreshState").textContent = !job.running ? "批量刷新结束" : job.stopping ? "等待已发出的请求完成" : "后台刷新额度"
+    $("refreshSummary").textContent = done+" / "+total+" · 并发上限 "+job.concurrency+" · 已更新 "+counts.updated+
+      " · 未取得新读数 "+counts.unchanged+" · 失败 "+counts.failed+" · 跳过 "+counts.skipped
+    $("stopRefresh").hidden = !job.running
+    $("stopRefresh").disabled = !counts.queued || job.stopping || stopping
+    drawRefreshResults()
+  } else if (previous?.running) notify("刷新任务已失效，请核对插件宿主是否重启")
+  drawRefreshButtons()
+  if (job?.running) {
+    if (!document.hidden) batchTimer = setTimeout(readBatch,1000)
+  } else if (started || previous?.running) {
+    // Only reconcile selections that still belong to the batch started in this tab.
+    if (batchSelection) for (const id of batchSelection) if (batchOutcomes.get(id)==="updated") selected.delete(id)
+    batchSelection = null
+    reload()
   }
-  const left = accounts.length - counts.updated - counts.unchanged - counts.failed
-  $("title").textContent = left ? "已停止刷新" : "刷新完成"
-  $("progress").textContent = "已更新 "+counts.updated+" · 未取得新读数 "+counts.unchanged+" · 失败 "+counts.failed+(left ? " · 未执行 "+left : "")
-  $("stopRefresh").remove()
-  $("close").textContent = "关闭"
-  reload()
+}
+async function readBatch() {
+  if (stopping || switchingPort || document.hidden) return
+  clearTimeout(batchTimer)
+  const version = ++batchVersion
+  try {
+    const {job} = await api("refreshbatch")
+    if (version === batchVersion) showBatch(job)
+  } catch {
+    if (version !== batchVersion || !batchJob?.running) return
+    $("refreshState").textContent = "进度读取失败，正在重试"
+    batchTimer = setTimeout(readBatch,1000)
+  }
+}
+async function refreshBatch(ids) {
+  const concurrency = $("refreshConcurrency").valueAsNumber
+  if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > ids.length) {
+    throw new Error("并发数应为 1 到 "+ids.length+" 之间的整数")
+  }
+  try {
+    const {job} = await api("refreshbatch",{ids,concurrency})
+    if (!job) throw new Error("未能确认刷新任务，请刷新列表")
+    ++batchVersion
+    clearTimeout(batchTimer)
+    modal.close()
+    showBatch(job,true)
+  } catch (error) {
+    // Another tab may have started a batch, or the submission reply may have been lost.
+    readBatch()
+    throw error
+  }
+}
+$("refreshDetails").onclick = () => {
+  const view = $("refreshResults")
+  view.hidden = !view.hidden
+  $("refreshDetails").setAttribute("aria-expanded",String(!view.hidden))
+  $("refreshDetails").textContent = view.hidden ? "查看明细" : "收起明细"
+  drawRefreshResults()
+}
+$("stopRefresh").onclick = async () => {
+  if (!batchJob?.running || batchJob.stopping || stopping) return
+  ++batchVersion
+  clearTimeout(batchTimer)
+  stopping = $("stopRefresh").disabled = true
+  try {
+    const {job} = await api("stoprefresh",{id:batchJob.id})
+    stopping = false
+    showBatch(job)
+  } catch (error) {
+    stopping = $("stopRefresh").disabled = false
+    notify(error.message)
+    readBatch()
+  }
 }
 
 function editProxy(proxy) {
@@ -740,7 +824,7 @@ $("metrics").onclick = event => {
 }
 $("accounts").onclick = () => navigate(false)
 $("proxies").onclick = () => navigate(true)
-$("reload").onclick = () => { reload(); poll() }
+$("reload").onclick = () => { reload(); poll(); readBatch() }
 $("clear").onclick = resetFilters
 $("query").oninput = () => { selected.clear(); proxySelection.clear(); draw(true) }
 for (const id of ["status","proxy","plan","pool","size","period","sort"]) $(id).onchange = () => {
@@ -922,8 +1006,13 @@ setInterval(poll,3000)
 setInterval(updateUsage,5000)
 setInterval(() => { if (!document.hidden && !modal.open) reload() },30000)
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !modal.open) { reload(); poll() }
+  if (document.hidden) clearTimeout(batchTimer)
+  else {
+    readBatch()
+    if (!modal.open) { reload(); poll() }
+  }
 })
 navigate(false)
 $("rows").innerHTML = '<tr><td colspan="10" class="empty">正在读取数据…</td></tr>'
 reload()
+readBatch()

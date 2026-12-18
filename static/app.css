@@ -47,6 +47,16 @@ main { padding:20px 2.6vw; max-width:2050px; margin:auto }
 .spacer { flex:1 }
 #batch { background:var(--mark); color:var(--accent); padding-block:8px }
 #batch button { min-height:28px; padding-block:3px }
+#refreshTask { background:var(--field); border-top:1px solid var(--line) }
+#refreshTask .bar { padding-block:8px }
+#refreshTask button { min-height:28px; padding-block:3px }
+#refreshState { color:var(--accent) }
+#refreshProgress { width:100px; accent-color:var(--accent) }
+#refreshSummary { font-size:12px; color:var(--soft) }
+#refreshResults { max-height:25vh; overflow:auto; padding:0 16px 8px; overflow-wrap:anywhere }
+#refreshResults .pair { padding:5px 0; border-top:1px solid var(--line) }
+#refreshResults .tag { white-space:nowrap }
+#modal #refreshConcurrency { width:92px; margin-left:8px }
 #probeBar { padding-top:0 }
 #probeBar button { min-height:30px; padding-block:3px }
 #probeRun { color:var(--accent); background:var(--mark); font-weight:600 }

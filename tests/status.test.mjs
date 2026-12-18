@@ -47,6 +47,44 @@ test("only explicit Google disablement applies, and only while the rest lasts", 
   assert.doesNotMatch(JSON.stringify(status({ rests })), /private/)
 })
 
+test("only current gateway rests carry cooldown categories, independently of labels and timestamps", () => {
+  const live = { accountRests: { "a@example.com": [
+    { why: "quota", until },
+    { why: "rate", model: "brief", until },
+    { why: "quota", rate: true, model: "rate-over-quota", until },
+    { why: "verify", model: "blocked", until },
+    { why: "other", model: "expired", until: new Date(now).toISOString() },
+    { why: "quota", model: "past", notice: true, at, until },
+  ] } }
+  const data = structuredClone(quotas)
+  data["agy-cli/a@example.com"].quota.windows[1].used = 100
+  const { tags } = status({ live, quotas: data, login: { offUntil: until } })
+  assert.deepEqual(tags.filter(t => Object.hasOwn(t, "cooldown")).map(t => [t.model, t.cooldown]), [
+    [undefined, "quota"], ["brief", "rate"], ["rate-over-quota", "rate"], ["blocked", "other"],
+  ])
+  assert.ok(tags.some(t => t.timing === "reset"))
+  assert.ok(tags.some(t => t.timing === "notice"))
+  assert.ok(tags.some(t => t.label === "已暂停"))
+})
+
+test("Google disablement is explicit on active rests, lapsed logins and newer quota failures", () => {
+  const reason = "Google has disabled this account's access to Antigravity"
+  const rest = { why: "restricted", by: "disabled", vendor: "Google", until }
+  const disabled = data => status({ quotas, ...data }).tags.filter(t => t.googleDisabled === true)
+  const failure = to => ({ misses: { "agy-cli|a@example.com": [{ why: reason, to }] } })
+  assert.deepEqual(disabled({ rests: { [ref]: rest } }).map(t => t.cooldown), ["other"])
+  for (const data of [{ login: { lapsed: reason } }, failure("2026-12-17T09:30:00Z")]) {
+    const tags = disabled(data)
+    assert.equal(tags.length, 1)
+    assert.equal(tags[0].label, "Google 已停用")
+    assert.ok(!Object.hasOwn(tags[0], "cooldown"))
+  }
+  for (const data of [failure(at), { login: { lapsed: "HTTP 403" } },
+    { rests: { [ref]: { ...rest, until: at } } }, { rests: { [ref]: { ...rest, vendor: "" } } }]) {
+    assert.deepEqual(disabled(data), [])
+  }
+})
+
 test("live model rests, notice-only limits and account state remain distinct", () => {
   const live = {
     account: { agyOn: user, logins: [{ user, on: true }] },

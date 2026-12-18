@@ -32,7 +32,7 @@ button.primary:hover:not(:disabled) { color:var(--card); filter:brightness(.9) }
 nav button { color:var(--soft); background:transparent; border:0; padding:6px 15px }
 nav button[aria-pressed=true] { color:var(--accent); font-weight:650; background:var(--card); box-shadow:0 1px 5px #001a2912 }
 main { padding:20px 2.6vw; max-width:2050px; margin:auto }
-#metrics { display:grid; grid-template-columns:repeat(6, 1fr); gap:12px; margin-bottom:18px }
+#metrics { display:grid; grid-template-columns:repeat(7, 1fr); gap:12px; margin-bottom:18px }
 #metrics button, #metrics div { color:var(--soft); background:var(--card); border:1px solid var(--line); border-radius:12px; padding:13px 17px; text-align:left; display:block }
 #metrics button[aria-pressed=true] { background:var(--mark); border-color:var(--accent) }
 #metrics b { display:block; font-size:24px; color:var(--text); font-weight:620; line-height:1.35; margin-top:4px }
@@ -163,12 +163,14 @@ dialog .preview { max-height:40vh; overflow:auto; margin:10px 0 }
 .preview label small { overflow-wrap:anywhere }
 #message { position:fixed; bottom:22px; left:50%; transform:translateX(-50%); z-index:4; color:var(--card); background:var(--text); padding:12px 20px; border-radius:10px; max-width:90%; white-space:pre-line; box-shadow:0 8px 25px #0002 }
 @media(max-width:980px) {
-  #metrics { grid-template-columns:repeat(3,1fr); gap:7px }
+  #metrics { grid-template-columns:repeat(4,1fr); gap:7px }
+  #metrics div { grid-column:span 2 }
   #metrics button,#metrics div { padding:8px 10px; font-size:12px }
   #metrics b { font-size:20px }
   .grid { grid-template-columns:1fr }
 }
 @media(max-width:640px) {
+  #metrics { grid-template-columns:repeat(2,1fr) }
   main { padding:10px }
   header { gap:8px; padding:12px }
   nav { order:3; width:100% }

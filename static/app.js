@@ -118,14 +118,29 @@ function choices() {
   options("plan","全部套餐", unique(state.accounts.map(a => a.plan)))
   options("proxy","全部代理", unique([...state.accounts.map(a => a.proxy.name), ...state.proxies.map(p => p.name)]))
 }
+const cooling = t => t.cooldown && Date.parse(t.until) > Date.now()
 const metrics = [
   ["","全部账号","",() => true],
   ["on","已启用","ok",a => a.on],
-  ["rest","冷却 / 限流","warn",a => a.tags.some(t => !t.label.startsWith("曾") && /冷却|限流/.test(t.label))],
+  ["rest","冷却 / 限流","warn",a => a.tags.some(cooling)],
+  ["quota","配额耗尽","warn",a => a.tags.some(t => t.cooldown === "quota" && cooling(t)) ||
+    a.windows.some(w => w.used === 100 && current(w))],
   ["off","已停用","",a => !a.on],
-  ["google","Google 已停用","bad",a => a.tags.some(t => /Google.*停用/.test(t.label))],
+  ["google","Google 已停用","bad",a => a.tags.some(t => t.googleDisabled && (!t.cooldown || cooling(t)))],
 ]
+let nextMetricExpiry = Infinity
 function overview() {
+  // Include hidden pages in the expiry schedule without rescanning every
+  // account on each countdown tick.
+  const now = Date.now()
+  nextMetricExpiry = Infinity
+  for (const account of state.accounts) {
+    for (const t of account.tags) {
+      if (!t.cooldown && t.timing !== "reset") continue
+      const at = Date.parse(t.until)
+      if (at > now && at < nextMetricExpiry) nextMetricExpiry = at
+    }
+  }
   const current = document.activeElement?.dataset.metric
   $("metrics").innerHTML = metrics.map(([id,text,tone,test]) =>
     '<button data-metric="'+id+'" class="'+tone+'" aria-pressed="'+(id===metric)+'">'+text+'<b>'+state.accounts.filter(test).length+'</b></button>'
@@ -1081,6 +1096,10 @@ setInterval(() => {
     t.textContent = countdown(t.dataset.reset,t.dataset.timing)
   }
   lastTick = now
+  if (now >= nextMetricExpiry) {
+    overview()
+    expired = true
+  }
   // Clear expired readings once, without polling the vendor on each tick.
   if (expired) draw()
 },1000)

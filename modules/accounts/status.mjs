@@ -43,15 +43,20 @@ function quotaWindows(entry, now, includeModels = false) {
 }
 
 // Keep diagnostics categorical. Raw messages may contain verification links or proxy credentials.
+function failureTag(why, fallback) {
+  if (/disabled in this account for violation of Terms of Service|Google has disabled this account's access to Antigravity/i.test(why)) {
+    return { label: "Google 已停用", googleDisabled: true }
+  }
+  return { label: quotaFailure(why) || fallback }
+}
+
 function quotaFailure(why) {
-  if (/disabled in this account for violation of Terms of Service|Google has disabled this account's access to Antigravity/i.test(why)) return "Google 已停用"
   if (/#3501|valid license of this product/i.test(why)) return "无有效许可"
   if (/verification required|VALIDATION_REQUIRED|needs to be verified|verify your account/i.test(why)) return "需验证"
   if (/due to be renewed/i.test(why)) return "登录待续期"
   if (/sign in again|sign-in (?:has expired|no longer works)|invalid_grant/i.test(why)) return "需重新登录"
   if (/network|proxy|timed? ?out|deadline exceeded/i.test(why)) return "配额读取网络异常"
   if (/not eligible|eligibility check failed|unsupported (?:country|region)/i.test(why)) return "资格检查未通过"
-  return "配额读取失败"
 }
 
 function restTag(rest, now) {
@@ -67,8 +72,11 @@ function restTag(rest, now) {
       ...(!rate && until && { timing: "notice" }), ...scope }
   }
   if (!(Date.parse(until) > now)) return
+  // Only live rests carry a cooldown category. A notice or a full quota
+  // window may have a deadline without blocking any gateway request.
+  scope.cooldown = rate ? "rate" : rest.why === "quota" ? "quota" : "other"
   if (rest.why === "restricted" && rest.by === "disabled" && rest.vendor === "Google") {
-    return { label: "Google 已停用", tone: "bad", detail: "Google 已停用此账号的 Antigravity 服务。时间为 Magpie 的重试期限。", ...scope }
+    return { label: "Google 已停用", googleDisabled: true, tone: "bad", detail: "Google 已停用此账号的 Antigravity 服务。时间为 Magpie 的重试期限。", ...scope }
   }
   const label = rate ? "限流" : restLabels.get(rest.why) || (model ? "模型冷却" : "冷却中")
   if (rest.why === "quota" && !rate) {
@@ -146,9 +154,8 @@ export function accountStatus({ id, user, login, provider, rests, notices, quota
   const current = list(live?.account?.logins).find(l => text(l?.user).toLowerCase() === key) ?? login
   const host = live ?? provider
   if (current?.lapsed) {
-    const reason = quotaFailure(current.lapsed)
-    const label = reason === "配额读取失败" ? "需重新登录" : reason
-    if (!tags.some(t => t.label === label)) tags.push({ label, tone: "bad" })
+    const failure = failureTag(current.lapsed, "需重新登录")
+    if (!tags.some(t => t.label === failure.label)) tags.push({ ...failure, tone: "bad" })
   }
   if (host?.off && (!host.offUntil || Date.parse(host.offUntil) > now)) {
     tags.push({ label: "提供商已停用", tone: "muted", ...(host.offUntil && { until: iso(host.offUntil) }) })
@@ -168,8 +175,8 @@ export function accountStatus({ id, user, login, provider, rests, notices, quota
   // A newer failed read can coexist with the last good snapshot. A held reading is not an error.
   const miss = list(misses?.[id + "|" + key]).at(-1)
   if (text(miss?.why) && Date.parse(miss.to) > (asOf ? Date.parse(asOf) : 0)) {
-    const label = quotaFailure(miss.why)
-    if (!tags.some(t => t.label === label)) tags.push({ label, tone: "warn", detail: "最近一次配额读取失败" })
+    const failure = failureTag(miss.why, "配额读取失败")
+    if (!tags.some(t => t.label === failure.label)) tags.push({ ...failure, tone: "warn", detail: "最近一次配额读取失败" })
   } else if (!windows.length) {
     tags.push({ label: "未读取配额", tone: "muted" })
   }

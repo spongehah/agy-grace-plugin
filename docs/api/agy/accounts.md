@@ -144,7 +144,7 @@
   "verification_proxy": "provider_default",
   "results": [
     {"status":"added","user":"user@example.com","account_id":"abc123","proxy_bound":true},
-    {"status":"failed","proxy_bound":false,"error":"账号导入失败"}
+    {"status":"failed","proxy_bound":false,"error":"invalid_grant: Token has been expired or revoked."}
   ]
 }
 ```
@@ -152,6 +152,8 @@
 按 `results` 逐项处理，宿主可能合并重复记录。成功状态有 `added`、`updated` 和 `exists`。状态为 `failed` 时检查该项的 `error`。
 
 ## 异常处理
+
+文件导入的单项失败、OAuth 登录失败和整次请求失败都使用 `error` 字符串。上游提供明确原因时，接口保留可安全展示的文字，移除宿主名称，并用 `[redacted]` 遮盖识别到的账号、代理凭据、令牌和内部地址。例如，`magpie error：xxxx` 返回 `error：xxxx`。未取得可用原因时返回通用提示。请按 HTTP 状态码、`status` 和 `proxy_bound` 判断结果，错误文案可能随上游版本改变。
 
 - 录入和保存代理分两步执行。若登录或导入成功但 `proxy_bound=false`，请在 Grace 账号管理中核对或重新设置代理。已有登录不会因绑定失败被删除，无需重放凭据。
 - HTTP 409 可能表示登录冲突、操作正在进行或代理配置已改变。先查询会话状态，再决定是否继续。

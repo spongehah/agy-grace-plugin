@@ -224,7 +224,7 @@ test("installing flows accept a redirect URL only after the login is waiting", f
   assert.deepEqual(calls.callbacks, [["native1", url]])
 }))
 
-test("a failed sign-in never discloses upstream errors or binds a proxy", fixture(async ({ api, ok, web, flow, calls }) => {
+test("a failed sign-in never discloses opaque upstream values or binds a proxy", fixture(async ({ api, ok, web, flow, calls }) => {
   await api.configure(config)
   const { session_id } = await ok("oauth/start", choice)
   web.callback = async () => {
@@ -248,7 +248,7 @@ test("cancellation stops the waiting Web sign-in and prevents callback replay", 
   assert.deepEqual(calls.bindings, [])
 }))
 
-test("file import binds only successful users and never returns raw credentials or vendor errors", fixture(async ({ api, calls, ok }) => {
+test("file import binds only successful users and hides credentials and opaque errors", fixture(async ({ api, calls, ok }) => {
   await api.configure(config)
   const files = [file, JSON.stringify({ token: { refresh_token: "private-second" }, id_token_email: "b@x" })]
   const { results } = await ok("accounts/import", { ...choice, files })
@@ -260,6 +260,53 @@ test("file import binds only successful users and never returns raw credentials 
   assert.notEqual(results[1].proxy_bound, true)
   assert.deepEqual(calls.imports, [["agy-cli", files]])
   assert.deepEqual(calls.bindings, [["@px1", [account.user], false]])
+}))
+
+const grantFailure = [
+  "Magpie Web http://127.0.0.1:3430/api/signin/import",
+  "https://proxy-user:proxy-password@edge.example.test:8443/check?code=private-code",
+  "account=reader@example.test username=service-user password=service-password",
+  "invalid_grant: Token has been expired or revoked.",
+  "Authorization: Bearer private-bearer",
+].join(" ")
+
+test("the callback reason survives when the final state has no message", fixture(async ({ api, ok, web, flow }) => {
+  await api.configure(config)
+  const { session_id } = await ok("oauth/start", choice)
+  web.callback = async (native, code) => {
+    flow.state = "failed"
+    throw Object.assign(new Error("Magpie error：invalid_grant " + native + " " + code), { status: 400 })
+  }
+  const path = "oauth/" + session_id
+  const failed = await ok(path + "/callback", { code: "private-short" })
+  assert.equal(failed.status, "failed")
+  assert.match(failed.error, /^error：invalid_grant/)
+  assert.equal((await ok(path)).error, failed.error)
+}))
+
+function assertGrantFailure(result) {
+  assert.equal(result.status, "failed")
+  assert.equal(typeof result.error, "string")
+  assert.match(result.error, /invalid_grant/i)
+  assert.match(result.error, /token has been expired or revoked/i)
+  assert.doesNotMatch(JSON.stringify(result), /magpie|https?:|127\.0\.0\.1|3430|\/api\/signin|example\.test|8443|reader@|proxy-user|proxy-password|service-user|service-password/i)
+}
+
+test("failed OAuth status preserves a safe grant diagnostic without disclosing connection details", fixture(async ({ api, ok, flow, calls }) => {
+  await api.configure(config)
+  const { session_id } = await ok("oauth/start", choice)
+  Object.assign(flow, { state: "failed", error: grantFailure, user: "reader@example.test" })
+  assertGrantFailure(await ok("oauth/" + session_id))
+  assert.deepEqual(calls.bindings, [])
+}))
+
+test("failed import rows preserve a safe grant diagnostic even when the HTTP request succeeds", fixture(async ({ api, ok, web, calls }) => {
+  await api.configure(config)
+  web.importFiles = async () => [{ status: "failed", user: "reader@example.test", error: grantFailure }]
+  const { results } = await ok("accounts/import", { ...choice, files: [file] })
+  assertGrantFailure(results[0])
+  assert.equal(results[0].proxy_bound, false)
+  assert.deepEqual(calls.bindings, [])
 }))
 
 test("an unexpected Web exception is not reflected to the caller", fixture(async ({ api, web, request, calls }) => {

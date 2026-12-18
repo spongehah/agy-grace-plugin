@@ -2,7 +2,7 @@ import { problem } from "../../core/gateway.mjs"
 
 // Magpie also interprets pasted OAuth redirects on its import route. Accept
 // only the JSON account formats recognized by agy-cli's import.mjs here.
-export function importTexts(files) {
+export function importTexts(files, secrets = []) {
   if (!Array.isArray(files) || !files.length || files.length > 100) throw problem("请提供 1 到 100 份账号文件")
   let count = 0
   function inspect(value, depth) {
@@ -11,6 +11,9 @@ export function importTexts(files) {
     if ((typeof token === "string" && token.trim()) ||
         (value.type === "oauth" && typeof value.refresh === "string" && value.refresh.split("|")[0].trim())) {
       if (++count > 100) throw problem("一次最多导入 100 个账号")
+      // Some CLI errors quote a submitted value without its field name.
+      secrets.push(token, value.token?.access_token, value.token?.id_token, value.access)
+      if (typeof value.refresh === "string") secrets.push(value.refresh.split("|")[0])
       return
     }
     for (const child of Object.values(value)) inspect(child, depth + 1)

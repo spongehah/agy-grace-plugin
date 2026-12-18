@@ -1,4 +1,5 @@
 import { problem } from "../../core/gateway.mjs"
+import { maskValues } from "../../core/diagnostic.mjs"
 import { importOne, listProxies } from "../proxies/service.mjs"
 
 const userKey = user => user.trim().toLowerCase()
@@ -8,6 +9,17 @@ function proxyFor(snap, id) {
   const proxy = listProxies(snap.settings, snap.providers).find(p => p.id === id)
   if (!proxy) throw problem("请指定有效的 proxy_id", 400)
   return { choice: "@" + id, fingerprint: proxy.testKey }
+}
+
+// File verification uses the provider default, which can differ from the
+// requested proxy. Cover both choices and any credentials on group members.
+function proxyMask({ settings, provider }, choice) {
+  const refs = [choice, provider.proxy || settings.proxy]
+  const saved = settings.proxies ?? []
+  const selected = saved.filter(p => refs.includes("@" + p.id))
+  const members = new Set(selected.flatMap(p => p.members ?? []))
+  const secrets = [...selected, ...saved.filter(p => members.has(p.id))].flatMap(p => [p.user, p.pass])
+  return text => maskValues(text, secrets)
 }
 
 // Expose only account identifiers and proxy references, never raw login records.
@@ -45,7 +57,7 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies) {
     // Keep only the information needed to detect an intervening edit.
     const before = new Map(snap.rows.map(row => [row.key, row.id]))
     const overrides = new Map(Object.entries(snap.provider.accountProxies ?? {}))
-    return { ...selected, provider: snap.provider.id, proxyId: id, before, overrides }
+    return { ...selected, provider: snap.provider.id, proxyId: id, before, overrides, maskProxy: proxyMask(snap, selected.choice) }
   }
 
   async function check(context) {

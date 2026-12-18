@@ -96,7 +96,7 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
       clearTimeout(retry)
       listenError = undefined
       await runtime?.ops.discard()
-      runtime = { fingerprint: hash(encoded), ops: createAccountAPI(enrollment, web) }
+      runtime = { fingerprint: hash(encoded), ops: createAccountAPI(enrollment, web, web_key) }
       return { enabled: true, web_url, endpoint }
     } finally { busy = false }
   }
@@ -118,7 +118,7 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
       const path = pathname.slice((root + "/agy").length)
       const fingerprint = hash(JSON.stringify(config))
       if (runtime?.fingerprint !== fingerprint) {
-        runtime = { fingerprint, ops: createAccountAPI(enrollment, webFactory(config)) }
+        runtime = { fingerprint, ops: createAccountAPI(enrollment, webFactory(config), config.web_key) }
       }
       const { ops } = runtime
       if (req.method === "GET" && (path === "/accounts" || path === "/proxies")) return json(await ops.handle(req, path))
@@ -127,7 +127,10 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
       try { return json(await ops.handle(req, path)) }
       finally { busy = false }
     } catch (error) {
-      if (error?.status >= 400 && error.status < 600) return json({ error: error.message }, error.status)
+      if (error?.status >= 400 && error.status < 600) {
+        // Local UI hints can name the host. The external contract must not.
+        return json({ error: error.message.replace(/Magpie(?: Web)?\s*/gi, "上游服务") }, error.status)
+      }
       return json({ error: "对外服务异常，请核实结果后重试" }, 500)
     }
   }

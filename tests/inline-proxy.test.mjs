@@ -67,8 +67,19 @@ async function fixture(t, proxies = []) {
   async function snapshot() {
     return { files: (await readdir(directory)).sort(), settings: await load("settings"), providers: await load("providers") }
   }
-  return { post, load, snapshot, calls, store, save }
+  return { post, load, snapshot, calls, store, save, web }
 }
+
+linux("unlabelled proxy credentials, login tokens and keys are not copied into import errors", async t => {
+  const { post, web } = await fixture(t, [saved])
+  const error = ["magpie error：invalid_grant", saved.user, saved.pass, file.token.refresh_token, config.web_key].join(" ")
+  web.importFiles = async () => [{ status: "failed", error }]
+  for (const choice of [{ proxy_id: saved.id }, { proxy }]) {
+    const { results } = await post("accounts/import", { ...choice, files: [file] })
+    assert.match(results[0].error, /^error：invalid_grant/)
+    assert.equal(results[0].proxy_bound, false)
+  }
+})
 
 linux("OAuth saves the protocal alias as a named proxy before authorization and binds that ID", async t => {
   const { post, load, calls, snapshot } = await fixture(t)

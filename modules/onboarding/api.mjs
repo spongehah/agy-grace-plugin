@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { problem } from "../../core/gateway.mjs"
+import { diagnostic } from "../../core/diagnostic.mjs"
 import { importTexts } from "./files.mjs"
 
 const flowLifetime = 10 * 60_000
@@ -30,8 +31,23 @@ function proxyChoice(body) {
 
 // Use an opaque Grace session ID, never a caller-supplied Magpie flow ID.
 // A second OAuth authorization would cancel the first inside agy itself.
-export function createAccountAPI(enrollment, web) {
+export function createAccountAPI(enrollment, web, webKey) {
   let flow
+  // HTTP errors, terminal OAuth states and individual file failures use the
+  // same credential filter. Never retain the submitted files in a session.
+  async function upstream(ctx, request, secrets = []) {
+    try { return await request() }
+    catch (error) {
+      if (!error?.status) throw error
+      const text = reason(ctx, { error: error.message }, secrets)
+      throw problem(text || "上游请求失败，请核实操作结果", error.status)
+    }
+  }
+
+  function reason(ctx, source, secrets = []) {
+    return diagnostic(source, [webKey, source?.user, ...secrets], ctx.maskProxy)
+  }
+
   function active() {
     if (flow && Date.now() >= flow.expires) flow = null
     return flow && !flow.final
@@ -43,7 +59,7 @@ export function createAccountAPI(enrollment, web) {
   }
 
   async function status() {
-    try { return await web.status(flow.native) }
+    try { return await upstream(flow.ctx, () => web.status(flow.native), [flow.native]) }
     catch (error) {
       // Web restarts and logins started outside Grace can invalidate the flow.
       if (error.status === 404) flow = null
@@ -59,7 +75,7 @@ export function createAccountAPI(enrollment, web) {
     catch { return new Map() }
   }
 
-  async function report(state) {
+  async function report(state, submitted, callbackError) {
     if (!state || state.id !== flow.native || (state.agent && state.agent !== flow.ctx.provider)) {
       throw problem("登录状态与发起的会话不符", 502)
     }
@@ -81,9 +97,13 @@ export function createAccountAPI(enrollment, web) {
       const account = bound.get(user.toLowerCase())
       out.proxy_bound = account?.proxy_bound === true
       if (account) Object.assign(out, { user, account_id: account.id })
-      if (!out.proxy_bound) out.error = "账号已录入，未能确认代理绑定，请在插件中核对"
-    } else if (state.state === "failed") out.error = "登录失败，请核对 agy-cli 状态或重新授权"
-    else if (state.state !== "canceled") throw problem("无法识别登录状态", 502)
+      if (!out.proxy_bound) {
+        const detail = reason(flow.ctx, state, [flow.native, submitted])
+        out.error = "账号已录入，未能确认代理绑定" + (detail ? " · " + detail : "，请在插件中核对")
+      }
+    } else if (state.state === "failed") {
+      out.error = reason(flow.ctx, state, [flow.native, submitted]) || callbackError || "登录失败，请核对 agy-cli 状态或重新授权"
+    } else if (state.state !== "canceled") throw problem("无法识别登录状态", 502)
     flow.final = out
     flow.ctx = null
     flow.expires = Date.now() + flowLifetime
@@ -93,8 +113,8 @@ export function createAccountAPI(enrollment, web) {
   async function start(body) {
     if (active()) throw problem("已有 agy-cli 登录等待完成，请先完成或取消", 409)
     const ctx = await enrollment.prepare(proxyChoice(body), true)
-    const state = await web.start(ctx.choice)
-    if (!state?.id) throw problem("未取得登录会话", 502)
+    const state = await upstream(ctx, () => web.start(ctx.choice))
+    if (!state?.id) throw problem(reason(ctx, state) || "未取得登录会话", 502)
     flow = { id: randomUUID(), native: state.id, ctx, proxyId: ctx.proxyId, expires: Date.now() + flowLifetime }
     try { return await report(state) }
     catch (error) {
@@ -108,7 +128,7 @@ export function createAccountAPI(enrollment, web) {
     if (!flow || id !== flow.id) throw notFound()
     if (flow.final) return flow.final
     if (action === "cancel") {
-      await web.cancel(flow.native)
+      await upstream(flow.ctx, () => web.cancel(flow.native), [flow.native])
     } else if (action === "callback") {
       const raw = body.code ?? body.url
       if (typeof raw !== "string" || !raw.trim() || /[\r\n\0]/.test(raw.trim()) ||
@@ -118,13 +138,14 @@ export function createAccountAPI(enrollment, web) {
       if (before.status !== "waiting") return before
       if (!before.auth_url) throw problem("授权链接尚未生成，请稍后提交", 409)
       await enrollment.check(flow.ctx)
-      try { await web.callback(flow.native, raw.trim()) }
+      try { await upstream(flow.ctx, () => web.callback(flow.native, raw.trim()), [flow.native, raw.trim()]) }
       catch (error) {
         // A refused code can both fail the HTTP call and finish the flow.
         const current = await status()
         if (current.state === "waiting") throw error
-        return report(current)
+        return report(current, raw.trim(), error.status ? error.message : undefined)
       }
+      return report(await status(), raw.trim())
     }
     return report(await status())
   }
@@ -132,19 +153,21 @@ export function createAccountAPI(enrollment, web) {
   async function importAccounts(body) {
     if (active()) throw problem("请先完成或取消正在进行的授权", 409)
     const proxy = proxyChoice(body)
-    const files = importTexts(body.files)
+    const secrets = []
+    const files = importTexts(body.files, secrets)
     const ctx = await enrollment.prepare(proxy)
     // The native import endpoint rejects proxy overrides for plugin accounts.
-    const rows = await web.importFiles(ctx.provider, files)
+    const rows = await upstream(ctx, () => web.importFiles(ctx.provider, files), secrets)
     const imported = rows.map(row => {
       const status = ["added", "updated", "exists"].includes(row?.status) ? row.status : "failed"
-      return { status, user: status !== "failed" && typeof row.user === "string" ? row.user.trim() : "" }
+      if (status === "failed") return { status, user: "", error: reason(ctx, row, secrets) || "账号导入失败" }
+      return { status, user: typeof row.user === "string" ? row.user.trim() : "" }
     })
     const users = imported.map(row => row.user).filter(Boolean)
     const bound = await bindings(ctx, users, false)
-    const results = imported.map(({ status, user }) => {
+    const results = imported.map(({ status, user, error }) => {
       const account = bound.get(user.toLowerCase())
-      if (status === "failed") return { status, proxy_bound: false, error: "账号导入失败" }
+      if (status === "failed") return { status, proxy_bound: false, error }
       if (!account?.proxy_bound) return { status, proxy_bound: false, error: "已导入，未能确认代理绑定，请核对" }
       return { status, user, account_id: account.id, proxy_bound: true }
     })

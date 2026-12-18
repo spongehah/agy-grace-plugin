@@ -120,6 +120,55 @@ test("ambiguous mutations are never replayed, redirected or returned as raw erro
   assert.equal(calls.length, 2)
 })
 
+test("a Web 400 keeps the specific message and punctuation without the host name", async () => {
+  const { web, calls } = fixture(login(), Response.json({ error: "magpie error：xxxx" }, { status: 400 }))
+  await assert.rejects(web.start("@jp"), { status: 400, message: "error：xxxx" })
+  assert.equal(calls.length, 2)
+})
+
+test("a missing agy CLI diagnostic omits the host update and shell instructions", async () => {
+  const message = "agy CLI not found. Update magpie and sign in again to have it installed, or install Antigravity CLI yourself: " +
+    "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+  const { web } = fixture(login(), Response.json({ error: message }, { status: 400 }))
+  await assert.rejects(web.start(), error => {
+    assert.equal(error.status, 400)
+    assert.match(error.message, /agy CLI not found/i)
+    assert.doesNotMatch(error.message, /magpie|update|curl|https?:|antigravity\.google|bash/i)
+    return true
+  })
+})
+
+test("a Web 400 preserves the grant diagnostic without echoing tokens or session cookies", async () => {
+  const error = "Cookie: " + cookie + "\n" + JSON.stringify({
+    error: "invalid_grant", error_description: "Token has been expired or revoked.",
+    access_token: "raw-secret-token", cookie, debug: "private-code",
+  })
+  const { web, calls } = fixture(login(), Response.json({ error, details: "untrusted-details" }, { status: 400 }))
+  await assert.rejects(web.callback(flow.id, "private-code"), failure => {
+    assert.equal(failure.status, 400)
+    assert.match(failure.message, /invalid_grant/i)
+    assert.match(failure.message, /token has been expired or revoked/i)
+    assert.doesNotMatch(failure.message, /magpie_web_|untrusted-details/i)
+    return safe(failure)
+  })
+  assert.equal(calls.length, 2)
+})
+
+test("a Web 400 never forwards an HTML page or arbitrary response fields", async () => {
+  for (const response of [
+    new Response("<html><body>raw-secret</body></html>", { status: 400, headers: { "Content-Type": "text/html" } }),
+    Response.json({ error: "<html><body>raw-secret</body></html>" }, { status: 400 }),
+    Response.json({ debug: "raw-secret", trace: "untrusted-details" }, { status: 400 }),
+  ]) {
+    const { web } = fixture(login(), response)
+    await assert.rejects(web.importFiles("agy-cli", ["{}"]), error => {
+      assert.equal(error.status, 400)
+      assert.doesNotMatch(error.message, /<html|<body|untrusted-details/i)
+      return safe(error)
+    })
+  }
+})
+
 test("untrusted session paths and other providers cannot dispatch requests", async () => {
   const { web, calls } = fixture()
   await assert.rejects(web.importFiles("agy-tui", ["{}"]), safe)

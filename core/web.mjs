@@ -1,4 +1,5 @@
 import { problem } from "./gateway.mjs"
+import { diagnostic } from "./diagnostic.mjs"
 
 // Match the literal authority before any URL parser can normalize alternate
 // IP spellings, encoded hosts or dot segments into an allowed destination.
@@ -64,6 +65,14 @@ export function createWebClient({ web_url, web_key, request = fetch }) {
       if (res.status === 200 && !noContent) {
         try { return await res.json() } catch { throw unexpected() }
       }
+      // Only sign-in routes return user-facing JSON errors. Never reflect
+      // Web login responses, authentication challenges or proxy error pages.
+      if (path !== "/api/providers" && res.status >= 400 && ![401, 403].includes(res.status) &&
+          res.headers.get("content-type")?.split(";")[0].trim() === "application/json") {
+        const payload = await res.json().catch(() => null)
+        const reason = diagnostic(payload, [web_key, data?.url])
+        if (reason) throw problem(reason, [400, 404].includes(res.status) ? res.status : 502)
+      }
       await res.body?.cancel().catch(() => {})
       if (res.status === 204 && noContent) return
       // Only the Web guard's 401 precedes dispatch. Never replay a write on
@@ -75,7 +84,7 @@ export function createWebClient({ web_url, web_key, request = fetch }) {
       }
       if (res.status === 403) throw denied()
       if (res.status === 404) throw problem("Magpie Web 接口或登录会话不存在，请重新打开", 404)
-      if (res.status === 400) throw problem("Magpie Web 未接受请求，请检查登录或导入内容")
+      if (res.status === 400) throw problem("上游未接受请求，请检查登录或导入内容")
       throw unexpected()
     }
   }

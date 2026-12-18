@@ -44,13 +44,14 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     return listProxies(settings, providers).map(({ id, name }) => ({ id, name }))
   }
 
+  async function catalog(provider) {
+    // A catalog miss must not turn a committed import into a retry.
+    try { return gatewayLogins(provider, await gateway.accounts(provider, false)) }
+    catch { return null }
+  }
+
   async function withPins(provider, items) {
-    let logins
-    if (items.some(item => item.user)) {
-      // A catalog miss must not turn a committed import into a retry.
-      try { logins = gatewayLogins(provider, await gateway.accounts(provider, false)) }
-      catch { /* The gateway may be offline or unavailable to this key. */ }
-    }
+    const logins = items.some(item => item.user) ? await catalog(provider) : null
     return items.map(item => ({ ...item, pin: logins?.get(userKey(item.user ?? ""))?.pin ?? null }))
   }
 
@@ -73,22 +74,42 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     return { rests: await saved("rests.json") }
   }
 
-  async function accounts(includeDetails = true, web) {
+  // A failed proxy bind must still be able to confirm logins beyond page one.
+  async function identities() {
+    const { rows } = await snapshot()
+    return rows.map(({ id, user }) => ({ id, user }))
+  }
+
+  async function accounts({ user, account_id, pin, page = 1, pageSize = 100 } = {}, web) {
     const { rows, provider, settings } = await snapshot()
-    const items = rows.map(({ id, user, key, on, plan }) => {
+    let matches = rows
+    if (user) {
+      const key = userKey(user)
+      matches = rows.filter(row => row.key === key)
+    } else if (account_id) {
+      matches = rows.filter(row => row.id === account_id)
+    } else if (pin && rows.length) {
+      // Resolve a pin once against the gateway's actual account IDs.
+      const logins = await catalog(provider.id)
+      matches = rows.filter(row => logins?.get(row.key)?.pin === pin)
+    }
+    const total = matches.length
+    const start = (page - 1) * pageSize
+    if (start >= total) return { data: [], total, page, pageSize }
+    // Only assemble account details for the requested page.
+    const items = matches.slice(start, start + pageSize).map(({ id, user, key, on, plan }) => {
       const choice = provider.accountProxies?.[key] || provider.proxy || settings.proxy || ""
       return { id, user, name: provider.accountNames?.[key] || user, on, plan: plan || "",
         proxy_id: choice.startsWith("@") ? choice.slice(1) : choice === "direct" ? "direct" : null }
     })
-    // The binding fallback needs only local identity. Read the optional
-    // snapshots once per public list, never once per account.
-    if (!includeDetails || !items.length) return items
     const [pinned, quotas, active] = await Promise.all([
-      withPins(provider.id, items), saved("quotas.json"), cooldowns(provider.id, web),
+      pin ? items.map(item => ({ ...item, pin })) : withPins(provider.id, items),
+      saved("quotas.json"), cooldowns(provider.id, web),
     ])
     const limits = { quotas, ...active }
     const now = Date.now()
-    return pinned.map(item => ({ ...item, ...accountLimits(provider.id, userKey(item.user), limits, now) }))
+    const data = pinned.map(item => ({ ...item, ...accountLimits(provider.id, userKey(item.user), limits, now) }))
+    return { data, total, page, pageSize }
   }
 
   async function prepare(proxy, oauth = false) {
@@ -198,5 +219,5 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     })
   }
 
-  return { proxies, accounts, withPins, prepare, check, bind }
+  return { proxies, accounts, identities, withPins, prepare, check, bind }
 }

@@ -46,7 +46,8 @@ const fixture = run => async () => {
     }
     const enrollment = {
       async withPins(provider, items) { return items.map(item => ({ ...item, pin: null })) },
-      async accounts() { calls.reads++; return [account] },
+      async identities() { return [account] },
+      async accounts() { calls.reads++; return { data: [account], total: 1, page: 1, pageSize: 100 } },
       async proxies() { calls.reads++; return [proxy] },
       async prepare(id) {
         assert.equal(id, choice.proxy_id)
@@ -128,7 +129,7 @@ test("page credentials cannot call the external routes and the API key cannot co
   assert.equal((await send("/v1/agy/accounts", ui)).status, 403)
   const listing = await send("/v1/agy/accounts", machine)
   assert.equal(listing.headers.get("access-control-allow-origin"), null)
-  assert.deepEqual(await listing.json(), { data: [account] })
+  assert.deepEqual(await listing.json(), { data: [account], total: 1, page: 1, pageSize: 100 })
   assert.equal((await send("/api/state", machine)).status, 403)
   assert.equal((await send("/v1/agy/admin", machine)).status, 404)
 }))
@@ -137,7 +138,7 @@ test("a failed Web key verification leaves the previous configuration usable", f
   await api.configure(config)
   web.verify = async () => { throw new Error("fixture rejected") }
   await assert.rejects(api.configure({ ...config, api_key: "x".repeat(32) }))
-  assert.deepEqual(await ok("accounts"), { data: [account] })
+  assert.deepEqual(await ok("accounts"), { data: [account], total: 1, page: 1, pageSize: 100 })
 }))
 
 test("a mismatched OAuth flow never receives a code, and revocation cancels the pending flow", fixture(async ({ api, request, ok, web, calls, flow }) => {

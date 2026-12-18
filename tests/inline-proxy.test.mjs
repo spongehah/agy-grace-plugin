@@ -77,16 +77,15 @@ async function fixture(t, proxies = [], listAccounts = () => []) {
   async function snapshot() {
     return { files: (await readdir(directory)).sort(), settings: await load("settings"), providers: await load("providers") }
   }
-  async function getAccounts() {
-    const response = await api.handle(new Request("http://127.0.0.1:3487/v1/agy/accounts", {
-      headers: { authorization: "Bearer " + config.api_key },
-    }))
-    assert.equal(response.status, 200)
-    const { data } = await response.json()
-    assert.doesNotMatch(JSON.stringify(data), /private-|refresh_token/)
-    return data
+  async function accountResponse(query = "", status = 200, headers = { authorization: "Bearer " + config.api_key }) {
+    const response = await api.handle(new Request("http://127.0.0.1:3487/v1/agy/accounts" + query, { headers }))
+    assert.equal(response.status, status)
+    const body = await response.json()
+    assert.doesNotMatch(JSON.stringify(body), /private-|refresh_token/)
+    return body
   }
-  return { post, load, snapshot, calls, store, save, web, publish, api, directory, getAccounts, lookups }
+  const getAccounts = async () => (await accountResponse()).data
+  return { post, load, snapshot, calls, store, save, web, publish, api, directory, getAccounts, accountResponse, lookups }
 }
 
 linux("unlabelled proxy credentials, login tokens and keys are not copied into import errors", async t => {
@@ -383,6 +382,119 @@ const gatewayRow = (user, id, provider = "agy-cli") => ({
 })
 const firstPin = gatewayRow(" new@EXAMPLE.COM ", "abcdef0123456789")
 const otherPin = gatewayRow(otherLogin.user, "0123456789abcdef")
+
+linux("account pages keep snapshot order, count before slicing and cap the page size at 1000", async t => {
+  const { publish, accountResponse, lookups, web } = await fixture(t)
+  const rows = Array.from({ length: 1005 }, (_, i) => ({
+    ...login, id: "id-" + i, home: "agy-cli#" + i, user: i + "@example.com",
+  }))
+  await publish(rows)
+  let reads = 0
+  web.accountRests = async () => { reads++; return {} }
+  for (const [query, page, pageSize] of [
+    ["", 1, 100], ["?page=2", 2, 100], ["?pageSize=3&page=4", 4, 3],
+    ["?pageSize=1001", 1, 1000], ["?page=2&pageSize=2000", 2, 1000],
+  ]) {
+    const { data, ...meta } = await accountResponse(query)
+    assert.deepEqual(meta, { total: rows.length, page, pageSize })
+    const expected = rows.slice((page - 1) * pageSize, page * pageSize)
+    assert.deepEqual(data.map(r => r.id), expected.map(r => r.id))
+    assert.deepEqual(lookups.splice(0), [["agy-cli", false]])
+  }
+  assert.equal(reads, 5)
+  assert.deepEqual(await accountResponse("?page=12"), { data: [], total: rows.length, page: 12, pageSize: 100 })
+  assert.deepEqual(await accountResponse("?page=2&account_id=id-1004&pageSize=1"),
+    { data: [], total: 1, page: 2, pageSize: 1 })
+  assert.deepEqual(lookups, [])
+  assert.equal(reads, 5)
+  // An identity past the default first page must be found before pagination.
+  const last = await accountResponse("?user=1004%40example.com&pageSize=1")
+  assert.equal(last.total, 1)
+  assert.deepEqual(last.data.map(row => row.id), ["id-1004"])
+})
+
+linux("an unconfirmed import binding still identifies an account past the default page", async t => {
+  const { publish, post, store, calls } = await fixture(t, [saved])
+  const earlier = Array.from({ length: 100 }, (_, i) => ({
+    ...login, id: "id-" + i, home: "agy-cli#" + i, user: i + "@example.com",
+  }))
+  await publish([...earlier, login])
+  store.update = async () => { throw new Error("private-write-conflict") }
+  const { results } = await post("accounts/import", { proxy_id: "jp", files: [file] })
+  assert.equal(results[0].status, "exists")
+  assert.equal(results[0].proxy_bound, false)
+  assert.equal(results[0].account_id, login.id)
+  assert.equal(results[0].user, login.user)
+  assert.deepEqual(calls, [])
+})
+
+linux("exact account queries retain the full row, including an encoded plus address and scoped gateway pin", async t => {
+  const target = { ...login, user: "New+Tag@example.com", plan: "Pro", on: false }
+  const pin = gatewayRow(target.user, firstPin.id)
+  const { publish, save, accountResponse, lookups } = await fixture(t, [saved], () => [pin, otherPin])
+  await save("providers", { providers: [{ id: "agy-cli", proxy: "@jp",
+    accountNames: { "new+tag@example.com": "work@example.com" } }] })
+  await save("quotas", { "agy-cli/new+tag@example.com": {
+    at: new Date().toISOString(), quota: { windows: [{ name: "5 hours", pool: "Gemini", used: 25 }] },
+  } })
+  await save("rests", { "agy-cli@new+tag@example.com": {
+    why: "quota", by: "resets", status: 429, until: new Date(Date.now() + 3_600_000).toISOString(),
+  } })
+  await publish([otherLogin, target])
+  const { data } = await accountResponse()
+  assert.equal(data.length, 2)
+  const row = data.find(item => item.id === target.id)
+  assert.equal(row.name, "work@example.com")
+  assert.equal(row.on, false)
+  assert.equal(row.pin, pin.pin)
+  assert.equal(row.quota_windows[0].remaining, 75)
+  assert.equal(row.cooldowns[0].status, 429)
+  assert.deepEqual(lookups.splice(0), [["agy-cli", false]])
+  for (const query of ["?user=%20NEW%2Btag%40EXAMPLE.com%20", "?account_id=" + target.id,
+    "?pin=" + pin.pin, "?pin=" + encodeURIComponent(pin.pin)]) {
+    assert.deepEqual(await accountResponse(query), { data: [row], total: 1, page: 1, pageSize: 100 })
+    assert.deepEqual(lookups.splice(0), [["agy-cli", false]])
+  }
+  assert.deepEqual(await accountResponse("?pageSize=2&pin=" + encodeURIComponent(pin.pin) + "&page=1"),
+    { data: [row], total: 1, page: 1, pageSize: 2 })
+  assert.deepEqual(lookups.splice(0), [["agy-cli", false]])
+  for (const query of ["?user=work@example.com", "?user=new", "?user=missing@example.com",
+    "?account_id=" + target.id.toUpperCase(), "?account_id=" + pin.id, "?pin=" + pin.id,
+    "?pin=agy-cli/" + pin.id.toUpperCase(), "?pin=agy-tui/" + pin.id]) {
+    assert.deepEqual(await accountResponse(query), { data: [], total: 0, page: 1, pageSize: 100 })
+  }
+})
+
+linux("pin filters never fall back to an unfiltered list for an ambiguous or unavailable gateway", async t => {
+  let matches
+  const { publish, accountResponse, lookups } = await fixture(t, [], () => {
+    if (!matches) throw new Error("private-gateway-error")
+    return matches
+  })
+  await publish([login, otherLogin])
+  for (const rows of [[], [firstPin, { ...firstPin, user: otherLogin.user }], [firstPin, firstPin], null]) {
+    matches = rows
+    assert.deepEqual(await accountResponse("?pin=" + firstPin.pin), { data: [], total: 0, page: 1, pageSize: 100 })
+    assert.deepEqual(lookups.splice(0), [["agy-cli", false]])
+  }
+})
+
+linux("account filters require authentication and reject ambiguous or empty requests without echoing input", async t => {
+  const { publish, accountResponse, lookups } = await fixture(t, [], () => [firstPin])
+  await publish()
+  await accountResponse("?user=private-input", 401, {})
+  await accountResponse("?private-param=private-input", 401, { authorization: "Bearer " + config.web_key })
+  for (const query of ["?user=", "?account_id=%20", "?pin", "?private-param=private-input",
+    "?user=private-input&user=private-input", "?account_id=private-input&pin=private-pin",
+    "?user=private-input&extra=1", "?pin=private-pin&pin=private-input",
+    "?page=", "?page=0", "?page=-1", "?page=1.5", "?page=1&page=1", "?page=private-input",
+    "?pageSize=0", "?pageSize=-1", "?pageSize=2.5", "?pageSize=1&pageSize=2", "?page_size=2"]) {
+    const body = await accountResponse(query, 400)
+    assert.equal(typeof body.error, "string")
+    assert.equal(body.data, undefined)
+  }
+  assert.deepEqual(lookups, [])
+})
 
 linux("GET accounts exposes measured pool windows and active live cooldowns without leaking them into imports", async t => {
   const { publish, save, web, getAccounts, post } = await fixture(t, [saved], () => [firstPin, otherPin])

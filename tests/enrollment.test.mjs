@@ -54,7 +54,7 @@ linux("list prefers current gateway cooldowns and reads quota windows from the r
     return { accountRests: { [key]: [{ why: "quota", rate: true, by: "retry-after", until, error: "private-text" }] } }
   }
   const web = { async accountRests() { calls.push("web") } }
-  const [row] = await enrollment.accounts(true, web)
+  const { data: [row] } = await enrollment.accounts({}, web)
   assert.deepEqual(calls, ["agy-cli-plugin"])
   assert.equal(row.cooldown_source, "live")
   assert.deepEqual(row.cooldowns, [{ reason: "rate", by: "retry-after", until, model: null, status: null }])
@@ -78,7 +78,7 @@ linux("bind only confirmed new users to the selected saved ID, preserving other 
   assert.deepEqual(saved.unrelated, [7])
   assert.deepEqual(saved.providers[0], custom)
   assert.deepEqual(saved.providers.find(p => p.id === "agy-cli-plugin").accountProxies, { [key]: "@tokyo" })
-  const users = await enrollment.accounts()
+  const { data: users } = await enrollment.accounts()
   const proxies = await enrollment.proxies()
   assert.ok(Array.isArray(users) && users.length === 2)
   assert.ok(Array.isArray(proxies) && proxies.length > 0)

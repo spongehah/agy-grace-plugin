@@ -19,6 +19,7 @@ const config = {
 const auth = { authorization: "Bearer " + config.api_key }
 const accounts = "/v1/agy/accounts"
 const user = { id: "one", user: "a@example.test" }
+const listing = { data: [user], total: 1, page: 1, pageSize: 100 }
 
 function occupy(port = 0) {
   return Bun.serve({ hostname: "127.0.0.1", port, fetch: () => new Response("occupied") })
@@ -35,7 +36,7 @@ const fixture = run => async () => {
   const state = { current: true, reads: 0 }
   const enrollment = {
     async withPins(provider, items) { return items.map(item => ({ ...item, pin: null })) },
-    async accounts() { state.reads++; return [user] },
+    async accounts(query) { state.reads++; state.query = query; return listing },
     async prepare(proxyId) { return { provider: "agy-cli", proxyId, before: new Map() } },
   }
   const make = () => createExternalAPI(enrollment, {
@@ -76,7 +77,10 @@ remote("remote API is opt-in and never serves private files, pairing routes or b
   }
   assert.equal((await get(port, accounts, { ...auth, origin: "null" })).status, 403)
   assert.equal(state.reads, 0)
-  assert.deepEqual(await (await get(port)).json(), { data: [user] })
+  assert.deepEqual(await (await get(port)).json(), listing)
+  assert.equal((await get(port, accounts + "?user=a%2Bb%40example.test&page=1&pageSize=1001")).status, 200)
+  assert.deepEqual(state.query, { user: "a+b@example.test", page: 1, pageSize: 1000 })
+  assert.equal((await get(port, accounts + "?user=a&account_id=b")).status, 400)
   await api.configure({ enabled: false })
   await assert.rejects(get(port))
 }))
@@ -142,7 +146,7 @@ remote("invalid addresses and busy ports do not replace a working listener or it
   try {
     await assert.rejects(api.configure({ ...options, listen_port: occupied.port, api_key: "B".repeat(40) }), { status: 409 })
     assert.equal((await api.configure()).listen_port, port)
-    assert.deepEqual(await (await get(port)).json(), { data: [user] })
+    assert.deepEqual(await (await get(port)).json(), listing)
     assert.equal(await (await get(occupied.port)).text(), "occupied")
   } finally {
     await occupied.stop(true)
@@ -171,7 +175,7 @@ remote("boot restores the listener and a retired host stops serving authenticate
     await assert.rejects(get(port))
     state.current = true
     await restarted.restore()
-    assert.deepEqual(await (await get(port)).json(), { data: [user] })
+    assert.deepEqual(await (await get(port)).json(), listing)
     state.current = false
     assert.equal((await get(port)).status, 403)
     assert.equal(state.reads, 1)
@@ -195,7 +199,7 @@ remote("a new host can acquire the remote port after the previous host drains", 
     const deadline = Date.now() + 3500
     while (Date.now() < deadline && (await restarted.configure()).listen_error) await Bun.sleep(100)
     assert.equal((await restarted.configure()).listen_error, undefined)
-    assert.deepEqual(await (await get(port)).json(), { data: [user] })
+    assert.deepEqual(await (await get(port)).json(), listing)
   } finally {
     await restarted.configure({ enabled: false })
   }

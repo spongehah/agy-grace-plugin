@@ -16,6 +16,23 @@ export async function readBody(req) {
   return value
 }
 
+function accountQuery(req) {
+  const query = {}
+  for (const [key, raw] of new URL(req.url).searchParams) {
+    const value = raw.trim()
+    if (!value || Object.hasOwn(query, key)) throw problem("查询参数不能为空或重复")
+    if (key === "page" || key === "pageSize") {
+      const n = Number(value)
+      if (!/^\d+$/.test(value) || !Number.isSafeInteger(n) || n < 1) throw problem("page 和 pageSize 必须是正整数")
+      query[key] = key === "pageSize" ? Math.min(n, 1000) : n
+    } else if (["user", "account_id", "pin"].includes(key)) {
+      if (query.user || query.account_id || query.pin) throw problem("user、account_id 和 pin 只能指定一个")
+      query[key] = value
+    } else throw problem("仅支持 user、account_id、pin、page 和 pageSize 查询参数")
+  }
+  return query
+}
+
 function proxyChoice(body) {
   if (Object.hasOwn(body, "proxy")) {
     if (Object.hasOwn(body, "proxy_id")) throw problem("proxy 和 proxy_id 只能指定一个")
@@ -196,7 +213,7 @@ export function createAccountAPI(enrollment, web, webKey) {
     // only report the same account, never a replacement under that email.
     const confirmed = new Map()
     if (users.some(user => !bound.get(user.toLowerCase())?.proxy_bound)) {
-      const accounts = await enrollment.accounts(false).catch(() => [])
+      const accounts = await enrollment.identities().catch(() => [])
       for (const { user, id } of accounts) {
         const key = user.toLowerCase()
         const expected = ctx.before.get(key)?.id ?? bound.get(key)?.id
@@ -215,7 +232,7 @@ export function createAccountAPI(enrollment, web, webKey) {
   }
   async function handle(req, path) {
     if (req.method === "GET" && path === "/proxies") return { data: await enrollment.proxies() }
-    if (req.method === "GET" && path === "/accounts") return { data: await enrollment.accounts(true, web) }
+    if (req.method === "GET" && path === "/accounts") return enrollment.accounts(accountQuery(req), web)
     if (req.method === "POST" && path === "/oauth/start") return start(await readBody(req))
     const match = /^\/oauth\/([a-zA-Z0-9_-]+)(?:\/(callback|cancel))?$/.exec(path)
     if (!match || req.method !== (match[2] ? "POST" : "GET")) throw notFound()

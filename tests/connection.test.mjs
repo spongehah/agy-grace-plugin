@@ -56,7 +56,7 @@ const fixture = run => async () => {
 }
 
 test("account listing fetches pins without requesting models and rejects unsafe or shared pins", fixture(async ({ manager, accounts, calls }) => {
-  const list = () => manager.enrollment.accounts()
+  const list = async () => (await manager.enrollment.accounts()).data
   const items = await list()
   assert.deepEqual(items.map(a => [a.id, a.pin]), [["A", "agy-cli/x"], ["B", "agy-cli/y"]])
   assert.deepEqual(calls, [["GET", base + "magpie/accounts?provider=agy-cli"]])

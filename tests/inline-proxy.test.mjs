@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createExternalAPI } from "../core/external-api.mjs"
@@ -26,9 +26,11 @@ async function fixture(t, proxies = []) {
     accountProxies: { "other@example.com": proxies.length ? "@jp" : "direct" } }] })
 
   // Simulate Web committing the login before Grace reads back the slot to bind.
-  async function publish() {
-    await save("plugin-auth", { [login.home]: { key: "private-handle", metadata: { email: login.user } } })
-    await save("logins", [login])
+  async function publish(rows = [login]) {
+    await save("plugin-auth", Object.fromEntries(rows.map(row => [row.home, {
+      key: "private-handle-" + row.id, metadata: { email: row.user },
+    }])))
+    await save("logins", rows)
   }
   const calls = []
   const flow = { id: "private-native", agent: "agy-cli", state: "waiting", url: "https://accounts.google.com/o/oauth2/auth" }
@@ -39,6 +41,7 @@ async function fixture(t, proxies = []) {
       return { ...flow }
     },
     async status() { return { ...flow } },
+    async cancel() { flow.state = "canceled" },
     async callback() {
       await publish()
       Object.assign(flow, { state: "done", user: login.user })
@@ -67,7 +70,7 @@ async function fixture(t, proxies = []) {
   async function snapshot() {
     return { files: (await readdir(directory)).sort(), settings: await load("settings"), providers: await load("providers") }
   }
-  return { post, load, snapshot, calls, store, save, web }
+  return { post, load, snapshot, calls, store, save, web, publish, api, directory }
 }
 
 linux("unlabelled proxy credentials, login tokens and keys are not copied into import errors", async t => {
@@ -256,6 +259,8 @@ linux("a failed account binding undoes only this import's proxy changes", async 
     }
     const { results } = await post("accounts/import", { proxy: { ...proxy, name: "Japan" }, files: [file] })
     assert.equal(results[0].status, "added")
+    assert.equal(results[0].user, login.user)
+    assert.equal(results[0].account_id, login.id)
     assert.equal(results[0].proxy_bound, false)
     assert.deepEqual(await load("settings"), before)
     assert.deepEqual(await load("logins"), [login])
@@ -281,12 +286,14 @@ linux("a binding conflict cannot roll back a proxy another account has adopted",
 
 linux("file import reuses and renames the same connection without replacing existing references", async t => {
   const { post, load, calls } = await fixture(t, [saved])
-  for (const name of ["Tokyo", "Japan"]) {
+  for (const [name, status, verification] of [["Tokyo", "added", "provider_default"], ["Japan", "exists", "skipped"]]) {
     const result = await post("accounts/import", { proxy: { ...proxy, name }, files: [file] })
     assert.equal(result.proxy_id, "jp")
-    assert.equal(result.verification_proxy, "provider_default")
+    assert.equal(result.verification_proxy, verification)
+    assert.equal(result.results[0].status, status)
     assert.equal(result.results[0].proxy_bound, true)
-    assert.deepEqual(calls.at(-1), ["agy-cli", [JSON.stringify(file)]])
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0], ["agy-cli", [JSON.stringify(file)]])
     assert.deepEqual((await load("settings")).proxies, [{ ...saved, name }])
   }
   const settings = await load("settings")
@@ -295,6 +302,212 @@ linux("file import reuses and renames the same connection without replacing exis
   const [provider] = (await load("providers")).providers
   assert.equal(provider.proxy, "direct")
   assert.deepEqual(provider.accountProxies, { "other@example.com": "@jp", "new@example.com": "@jp" })
+})
+
+linux("a known email changes only the explicit account proxy, and repeating it writes nothing", async t => {
+  const { post, publish, calls, load, directory } = await fixture(t, [saved])
+  await publish()
+  const body = { proxy_id: "jp", files: [{ ...file, id_token_email: "  NEW@Example.COM " }] }
+  const inodes = () => Promise.all(["providers", "settings", "logins", "plugin-auth"].map(async name =>
+    (await stat(join(directory, name + ".json"))).ino))
+  const before = await inodes()
+  const result = await post("accounts/import", body)
+  assert.equal(result.verification_proxy, "skipped")
+  assert.equal(result.proxy_id, "jp")
+  assert.equal(result.results[0].status, "exists")
+  assert.equal(result.results[0].user, login.user)
+  assert.equal(result.results[0].account_id, login.id)
+  assert.equal(result.results[0].proxy_bound, true)
+  assert.deepEqual((await load("providers")).providers[0].accountProxies,
+    { "other@example.com": "@jp", "new@example.com": "@jp" })
+  // The store replaces written files atomically. A no-op must preserve the inode.
+  const changed = await inodes()
+  assert.notEqual(changed[0], before[0])
+  assert.deepEqual(changed.slice(1), before.slice(1))
+  assert.deepEqual(await post("accounts/import", body), result)
+  assert.deepEqual(await inodes(), changed)
+  assert.deepEqual(calls, [])
+})
+
+linux("a known email cannot bypass validation of the required refresh token", async t => {
+  const { publish, post, calls, snapshot } = await fixture(t, [saved])
+  await publish()
+  const before = await snapshot()
+  for (const token of [{}, { refresh_token: "  " }, { refresh_token: 1 }]) {
+    await post("accounts/import", { proxy_id: "jp", files: [{ token, id_token_email: login.user }] }, 400)
+  }
+  assert.deepEqual(await snapshot(), before)
+  assert.deepEqual(calls, [])
+})
+
+linux("neither a legacy accountId nor an email-shaped display alias bypasses validation", async t => {
+  const { publish, post, web, calls, load, save } = await fixture(t, [saved])
+  await publish()
+  const providers = await load("providers")
+  providers.providers[0].accountNames = { "new@example.com": "alias@example.com" }
+  await save("providers", providers)
+  const legacy = { type: "oauth", refresh: "private-legacy|project", accountId: login.user }
+  web.importFiles = async (...args) => {
+    calls.push(args)
+    return [{ status: "failed", error: "invalid_grant" }]
+  }
+  for (const record of [legacy, { ...file, id_token_email: "alias@example.com" }]) {
+    const result = await post("accounts/import", { proxy_id: "jp", files: [record] })
+    assert.equal(result.verification_proxy, "provider_default")
+    assert.equal(result.results[0].status, "failed")
+  }
+  assert.equal(calls.length, 2)
+  assert.deepEqual(await load("providers"), providers)
+})
+
+const otherLogin = { ...login, id: "other-id", user: "other@example.com", home: "agy-cli#other" }
+const otherFile = { token: { refresh_token: "private-other" }, id_token_email: otherLogin.user }
+
+linux("a local match returns the same account identity fields as an upstream import", async t => {
+  const { publish, post, web, save, load } = await fixture(t, [saved])
+  const providers = await load("providers")
+  providers.providers[0].accountNames = { "new@example.com": "Work" }
+  await save("providers", providers)
+  let imports = 0
+  web.importFiles = async () => {
+    imports++
+    await publish([otherLogin, { ...login, on: false, plan: "Pro" }])
+    return [{ status: "added", user: login.user }]
+  }
+  const send = async () => (await post("accounts/import", { proxy_id: "jp", files: [file] })).results[0]
+  const added = await send()
+  assert.deepEqual(added, { status: "added", user: login.user, account_id: login.id, proxy_bound: true })
+  assert.deepEqual(await send(), { ...added, status: "exists" })
+  assert.equal(imports, 1)
+})
+
+linux("a confirmed existing login keeps its identity when its proxy binding fails", async t => {
+  const { publish, post, store, load, calls } = await fixture(t, [saved])
+  await publish([otherLogin, { ...login, on: false, plan: "Pro" }])
+  const before = await load("providers")
+  store.update = async () => { throw new Error("private-write-failure") }
+  const { results } = await post("accounts/import", { proxy_id: "jp", files: [file] })
+  const { error, ...row } = results[0]
+  assert.ok(error)
+  assert.deepEqual(row, { status: "exists", user: login.user, account_id: login.id, proxy_bound: false })
+  assert.deepEqual(await load("providers"), before)
+  assert.deepEqual(calls, [])
+})
+
+linux("a replacement login is not reported as the original after a binding conflict", async t => {
+  const { publish, post, store, calls } = await fixture(t, [saved])
+  await publish()
+  store.update = async () => {
+    await publish([{ ...login, id: "replacement" }])
+    throw new Error("simulated write conflict")
+  }
+  const { results } = await post("accounts/import", { proxy_id: "jp", files: [file] })
+  assert.equal(results[0].status, "exists")
+  assert.equal(results[0].proxy_bound, false)
+  assert.equal(results[0].account_id, undefined)
+  assert.equal(results[0].user, undefined)
+  assert.deepEqual(calls, [])
+})
+
+linux("local matches during OAuth still validate files and never submit a rejected mixed request", async t => {
+  const { publish, post, api, snapshot, calls } = await fixture(t, [saved])
+  await publish()
+  await api.configure({ section: "queue", queue_limit: 0 })
+  const { session_id } = await post("oauth/start", { proxy_id: "direct" })
+  const before = await snapshot()
+  const send = (files, status) => post("accounts/import", { proxy_id: "jp", files }, status)
+  await send([file, {}], 400)
+  const full = await send([file, otherFile], 409)
+  assert.equal(full.code, "import_queue_full")
+  assert.deepEqual(await snapshot(), before)
+  const encoded = "go-keyring-base64:" + Buffer.from(JSON.stringify(file)).toString("base64")
+  const local = await send([encoded, { ...otherFile, token: file.token }], 200)
+  assert.equal(local.verification_proxy, "skipped")
+  assert.equal(local.results.length, 1)
+  assert.equal(local.results[0].account_id, login.id)
+  assert.equal(calls.length, 1)
+  assert.equal((await post("oauth/" + session_id + "/cancel", {})).status, "canceled")
+})
+
+linux("queued mixed imports do not send a replaced local login to Web", async t => {
+  const { publish, post, api, snapshot, calls } = await fixture(t, [saved])
+  await publish()
+  const { session_id } = await post("oauth/start", { proxy_id: "direct" })
+  const before = await snapshot()
+  const pending = post("accounts/import", { proxy_id: "jp", files: [file, otherFile] }, 409)
+  const deadline = Date.now() + 2000
+  while (!(await api.configure()).queue_waiting && Date.now() < deadline) await Bun.sleep(5)
+  assert.equal((await api.configure()).queue_waiting, 1)
+  await publish([{ ...login, id: "replacement" }])
+  await post("oauth/" + session_id + "/cancel", {})
+  assert.match((await pending).error, /账号发生变化/)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(await snapshot(), before)
+})
+
+linux("mixed nested files send only unknown and unnamed logins and merge results in deduplicated order", async t => {
+  const { publish, post, web, load, calls } = await fixture(t, [saved])
+  await publish()
+  const unnamed = { token: { refresh_token: "private-unnamed" } }
+  web.importFiles = async (provider, texts) => {
+    calls.push({ provider, texts })
+    await publish([login, otherLogin])
+    return [{ status: "added", user: otherLogin.user }, { status: "failed", error: "invalid_grant" }]
+  }
+  const files = [{ nested: [otherFile, file, unnamed] }, JSON.stringify([file, otherFile])]
+  const result = await post("accounts/import", { proxy_id: "direct", files })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].provider, "agy-cli")
+  const sent = calls[0].texts.join("")
+  assert.deepEqual(sent.match(/private-[a-z]+/g), [otherFile.token.refresh_token, unnamed.token.refresh_token])
+  assert.equal(result.verification_proxy, "provider_default")
+  assert.deepEqual(result.results.map(row => [row.status, row.account_id, row.proxy_bound]), [
+    ["added", otherLogin.id, true], ["exists", login.id, true], ["failed", undefined, false],
+  ])
+  assert.deepEqual((await load("providers")).providers[0].accountProxies,
+    { "other@example.com": "direct", "new@example.com": "direct" })
+})
+
+linux("known logins bypass a full queue, and a queued duplicate rechecks after the first import", async t => {
+  const { publish, post, api, web, calls } = await fixture(t, [saved])
+  await publish([otherLogin])
+  await api.configure({ section: "queue", queue_limit: 1 })
+  let release
+  const hold = new Promise(resolve => { release = resolve })
+  web.importFiles = async (...args) => {
+    calls.push(args)
+    await hold
+    await publish([login, otherLogin])
+    return [{ status: "added", user: login.user }]
+  }
+  async function waitFor(ready) {
+    const deadline = Date.now() + 2000
+    do {
+      if (await ready()) return
+      await new Promise(resolve => setTimeout(resolve, 5))
+    } while (Date.now() < deadline)
+    assert.fail("import did not reach the expected queue state")
+  }
+  const send = record => post("accounts/import", { proxy_id: "jp", files: [record] })
+  const pending = [send(file)]
+  try {
+    await waitFor(() => calls.length === 1)
+    pending.push(send(file))
+    await waitFor(async () => (await api.configure()).queue_waiting === 1)
+    const existing = await send(otherFile)
+    assert.equal(existing.verification_proxy, "skipped")
+    assert.equal(existing.results[0].account_id, otherLogin.id)
+    assert.equal((await api.configure()).queue_waiting, 1)
+  } finally {
+    release()
+    await Promise.allSettled(pending)
+  }
+  const [first, second] = await Promise.all(pending)
+  assert.equal(first.results[0].status, "added")
+  assert.equal(second.results[0].status, "exists")
+  assert.equal(second.verification_proxy, "skipped")
+  assert.equal(second.results[0].proxy_bound, true)
+  assert.equal(calls.length, 1)
 })
 
 linux("same endpoint with different credentials adds a new proxy and binds only the imported login", async t => {

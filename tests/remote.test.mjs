@@ -35,7 +35,7 @@ const fixture = run => async () => {
   const state = { current: true, reads: 0 }
   const enrollment = {
     async accounts() { state.reads++; return [user] },
-    async prepare(proxyId) { return { provider: "agy-cli", proxyId } },
+    async prepare(proxyId) { return { provider: "agy-cli", proxyId, before: new Map() } },
   }
   const make = () => createExternalAPI(enrollment, {
     directory, port: 3487, sessionKey, isCurrent: async () => state.current,

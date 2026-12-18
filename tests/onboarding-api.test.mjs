@@ -49,7 +49,7 @@ const fixture = run => async () => {
       async proxies() { calls.reads++; return [proxy] },
       async prepare(id) {
         assert.equal(id, choice.proxy_id)
-        return { provider: "agy-cli", choice: "@px1", proxyId: id }
+        return { provider: "agy-cli", choice: "@px1", proxyId: id, before: new Map() }
       },
       async check(ctx) { assert.equal(ctx.choice, "@px1") },
       async bind(ctx, users, oauth) {

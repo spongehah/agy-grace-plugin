@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import { problem } from "../../core/gateway.mjs"
 import { diagnostic } from "../../core/diagnostic.mjs"
 import { disconnected } from "../../core/import-queue.mjs"
-import { importTexts } from "./files.mjs"
+import { checkSize, importRecords } from "./files.mjs"
 
 const flowLifetime = 10 * 60_000
 const notFound = () => problem("接口或登录会话不存在", 404)
@@ -152,30 +152,66 @@ export function createAccountAPI(enrollment, web, webKey) {
     return report(await status())
   }
 
-  async function importAccounts(body, signal) {
-    if (active()) throw problem("请先完成或取消正在进行的授权", 409)
+  function planImport(body) {
     const proxy = proxyChoice(body)
     const secrets = []
-    const files = importTexts(body.files, secrets)
+    const records = importRecords(body.files, secrets)
+    return { proxy, records, secrets }
+  }
+
+  async function importAccounts({ proxy, records, secrets }, signal, localOnly) {
     const ctx = await enrollment.prepare(proxy)
+    const files = []
+    const local = records.map(record => {
+      const login = record.key && ctx.before.get(record.key)
+      // If a previously matched login disappeared while queued, don't send
+      // its credentials upstream or redirect its binding to a replacement.
+      if (record.matched && login?.id !== record.matched) throw problem("已匹配的账号发生变化，请核对后重新提交", 409)
+      if (login) {
+        record.matched = login.id
+        return { status: "exists", user: login.user }
+      }
+      files.push(record.text)
+      return null
+    })
     // Stop before dispatch, but always reconcile an import once submitted.
     if (signal.aborted) throw disconnected()
+    if (files.length && localOnly) return null
+    if (files.length && active()) throw problem("请先完成或取消正在进行的授权", 409)
+    checkSize(files)
     // The native import endpoint rejects proxy overrides for plugin accounts.
-    const rows = await upstream(ctx, () => web.importFiles(ctx.provider, files), secrets)
-    const imported = rows.map(row => {
+    const rows = files.length ? await upstream(ctx, () => web.importFiles(ctx.provider, files), secrets) : []
+    const remote = rows.map(row => {
       const status = ["added", "updated", "exists"].includes(row?.status) ? row.status : "failed"
       if (status === "failed") return { status, user: "", error: reason(ctx, row, secrets) || "账号导入失败" }
       return { status, user: typeof row.user === "string" ? row.user.trim() : "" }
     })
+    // A host can coalesce results. Never infer a remote identity from an
+    // input position; preserve order only when the counts agree.
+    let index = 0
+    const imported = remote.length === files.length ? local.map(row => row ?? remote[index++]) : local.filter(Boolean).concat(remote)
     const users = imported.map(row => row.user).filter(Boolean)
     const bound = await bindings(ctx, users, false)
+    // Binding and identity are independent. On conflict, re-read once and
+    // only report the same account, never a replacement under that email.
+    const confirmed = new Map()
+    if (users.some(user => !bound.get(user.toLowerCase())?.proxy_bound)) {
+      const accounts = await enrollment.accounts().catch(() => [])
+      for (const { user, id } of accounts) {
+        const key = user.toLowerCase()
+        const expected = ctx.before.get(key)?.id ?? bound.get(key)?.id
+        if (!expected || expected === id) confirmed.set(key, { user, account_id: id })
+      }
+    }
     const results = imported.map(({ status, user, error }) => {
-      const account = bound.get(user.toLowerCase())
       if (status === "failed") return { status, proxy_bound: false, error }
-      if (!account?.proxy_bound) return { status, proxy_bound: false, error: "已导入，未能确认代理绑定，请核对" }
-      return { status, user, account_id: account.id, proxy_bound: true }
+      const key = user.toLowerCase()
+      const account = bound.get(key)
+      if (account?.proxy_bound) return { status, user, account_id: account.id, proxy_bound: true }
+      return { status, ...confirmed.get(key), proxy_bound: false,
+        error: status === "exists" ? "账号已存在，未能确认代理绑定，请核对" : "已导入，未能确认代理绑定，请核对" }
     })
-    return { proxy_id: ctx.proxyId, verification_proxy: "provider_default", results }
+    return { proxy_id: ctx.proxyId, verification_proxy: files.length ? "provider_default" : "skipped", results }
   }
   async function handle(req, path) {
     if (req.method === "GET" && path === "/proxies") return { data: await enrollment.proxies() }
@@ -185,5 +221,5 @@ export function createAccountAPI(enrollment, web, webKey) {
     if (!match || req.method !== (match[2] ? "POST" : "GET")) throw notFound()
     return session(match[1], match[2], match[2] === "callback" ? await readBody(req) : null)
   }
-  return { handle, active, discard, importAccounts, authorizationUntil: () => active() ? flow.expires : 0 }
+  return { handle, active, discard, planImport, importAccounts, authorizationUntil: () => active() ? flow.expires : 0 }
 }

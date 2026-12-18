@@ -59,7 +59,7 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies) {
     const selected = id === null ? { choice: oauth ? loginURL(plan.url, proxy) : null } : proxyFor(snap, id)
     const pending = plan && plan.action !== "reuse" ? proxy : null
     // Keep only the information needed to detect an intervening edit.
-    const before = new Map(snap.rows.map(row => [row.key, row.id]))
+    const before = new Map(snap.rows.map(({ key, id, user }) => [key, { id, user }]))
     const overrides = new Map(Object.entries(snap.provider.accountProxies ?? {}))
     return { ...selected, provider: snap.provider.id, proxyId: id, before, overrides, pending,
       replaceDefault: oauth && id === null && snap.provider.proxy !== selected.choice,
@@ -82,20 +82,32 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies) {
     return snap
   }
 
-  async function bind(context, users, oauth = false) {
+  // Local hits bypass the import queue. Serialize only the short binding
+  // step with other enrollments, keeping the file revision guards in place.
+  let lastBinding = Promise.resolve()
+  function bind(context, users, oauth = false) {
+    const task = lastBinding.then(() => bindChecked(context, users, oauth))
+    lastBinding = task.catch(() => {})
+    return task
+  }
+
+  async function bindChecked(context, users, oauth) {
     const keys = new Set(users.map(userKey))
-    // Only match the login returned by Magpie, never aliases or a list delta.
+    // Only match canonical login names, never aliases or a list delta.
     const snap = await check(context)
     const chosen = []
     for (const row of snap.rows) {
       if (!keys.has(row.key)) continue
-      if (context.before.has(row.key) && context.before.get(row.key) !== row.id) continue
+      if (context.before.has(row.key) && context.before.get(row.key).id !== row.id) continue
       const now = snap.provider.accountProxies?.[row.key]
       const native = oauth && !now && snap.provider.proxy === context.choice
       if (now !== context.overrides.get(row.key) && now !== context.choice && !native) continue
       chosen.push(row)
     }
     if (!chosen.length) return new Map()
+    if (!context.pending && chosen.every(row => snap.provider.accountProxies?.[row.key] === context.choice)) {
+      return new Map(chosen.map(({ key, id }) => [key, { id, proxy_bound: true }]))
+    }
     // Only create or rename after matching a successful login. Keep the
     // original provider and login revisions pinned across the settings write.
     let target = context

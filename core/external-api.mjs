@@ -126,16 +126,23 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
       if (req.method === "GET" && (path === "/accounts" || path === "/proxies")) return json(await ops.handle(req, path))
       if (req.method === "POST" && path === "/accounts/import") {
         const signal = req.signal
-        const body = await readBody(req)
-        return json(await queue.submit(signal, async () => {
+        const plan = ops.planImport(await readBody(req))
+        async function execute(localOnly) {
           // A request may outlive its key or listener while waiting. Never
           // dispatch it against a new configuration or replay a Web write.
           const current = await read()
           if (ops !== runtime?.ops || hash(JSON.stringify(current)) !== fingerprint) throw unauthorized()
           if (remote && !await listener.accepts(remote, current)) throw problem("远程监听已失效", 403)
           if (signal.aborted || server?.requestIP(req) === null) throw disconnected()
-          return ops.importAccounts(body, signal)
-        }, () => server?.timeout(req, 0)))
+          return ops.importAccounts(plan, signal, localOnly)
+        }
+        // All-local requests need no Web slot. A mixed batch does not write
+        // anything until admitted, then checks again against fresh logins.
+        if (plan.records.some(record => record.key)) {
+          const result = await execute(true)
+          if (result) return json(result)
+        }
+        return json(await queue.submit(signal, () => execute(false), () => server?.timeout(req, 0)))
       }
       return json(await queue.exclusive(() => ops.handle(req, path)))
     } catch (error) {

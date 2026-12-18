@@ -138,11 +138,11 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
         }
         // All-local requests need no Web slot. A mixed batch does not write
         // anything until admitted, then checks again against fresh logins.
-        if (plan.records.some(record => record.key)) {
-          const result = await execute(true)
-          if (result) return json(result)
-        }
-        return json(await queue.submit(signal, () => execute(false), () => server?.timeout(req, 0)))
+        const local = plan.records.some(record => record.key) ? await execute(true) : null
+        const { provider, ...result } = local ?? await queue.submit(signal, () => execute(false), () => server?.timeout(req, 0))
+        // Release the import slot before the read-only gateway lookup.
+        result.results = await enrollment.withPins(provider, result.results)
+        return json(result)
       }
       return json(await queue.exclusive(() => ops.handle(req, path)))
     } catch (error) {

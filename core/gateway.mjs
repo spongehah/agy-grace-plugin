@@ -70,7 +70,7 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
   const root = "http://127.0.0.1:" + port + "/v1/"
   const base = root + "magpie/"
   const localKey = () => process.env.MAGPIE_LOCAL_KEY || process.env.MAGPIE_KEY
-  async function call(route, body, suppliedKey) {
+  async function call(route, body, suppliedKey, timeout = route.startsWith("quotas/") ? 40000 : 10000) {
     const admin = route.startsWith("admin/")
     const key = admin ? suppliedKey ?? await getKey() : localKey()
     if (admin && !key) throw problem("本机管理密钥缺失或权限不正确", 403)
@@ -80,7 +80,7 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
     try {
       response = await request(base + route, {
         method: body ? "POST" : "GET", headers, redirect: "error", proxy: null,
-        body: body && JSON.stringify(body), signal: AbortSignal.timeout(route.startsWith("quotas/") ? 40000 : 10000),
+        body: body && JSON.stringify(body), signal: AbortSignal.timeout(timeout),
       })
     } catch {
       throw problem("Magpie 网关未响应，请刷新后核实", 503)
@@ -104,8 +104,10 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
       const state = await call("admin/providers")
       return state.providers.find(p => p.id === id && p.account?.builtin === "agy-cli") ?? null
     },
-    async accounts(id) {
-      const result = await call("accounts?provider=" + encodeURIComponent(id) + "&models=full")
+    async accounts(id, withModels = true) {
+      const route = "accounts?provider=" + encodeURIComponent(id)
+      // Keep optional pin lookups short and avoid building the model catalog.
+      const result = withModels ? await call(route + "&models=full") : await call(route, undefined, undefined, 3000)
       if (!Array.isArray(result?.data)) throw problem("网关未返回账号模型列表", 502)
       return result.data
     },

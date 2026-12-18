@@ -41,7 +41,9 @@ const fixture = run => async () => {
       getKey: () => { throw new Error("admin key must not be read") },
       request: async (url, options) => {
         calls.push([options.method, url])
-        if (url === base + "magpie/accounts?provider=agy-cli&models=full") return Response.json({ object: "list", data: accounts })
+        if (url === base + "magpie/accounts?provider=agy-cli" || url === base + "magpie/accounts?provider=agy-cli&models=full") {
+          return Response.json({ object: "list", data: accounts })
+        }
         if (url !== base + "chat/completions" || options.method !== "POST") throw new Error("unexpected request")
         chats.push({ pin: new Headers(options.headers).get("X-Magpie-Account"), body: JSON.parse(options.body), redirect: options.redirect })
         return mock.answer()
@@ -52,6 +54,18 @@ const fixture = run => async () => {
     await rm(dir, { recursive: true, force: true })
   }
 }
+
+test("account listing fetches pins without requesting models and rejects unsafe or shared pins", fixture(async ({ manager, accounts, calls }) => {
+  const list = () => manager.enrollment.accounts()
+  const items = await list()
+  assert.deepEqual(items.map(a => [a.id, a.pin]), [["A", "agy-cli/x"], ["B", "agy-cli/y"]])
+  assert.deepEqual(calls, [["GET", base + "magpie/accounts?provider=agy-cli"]])
+  assert.doesNotMatch(JSON.stringify(items), /secret-|models|gemini/)
+  Object.assign(accounts[0], { id: "x", pin: "agy-cli/x" })
+  assert.deepEqual((await list()).map(a => a.pin), [null, null])
+  Object.assign(accounts[0], { id: "y\r\nOther: unsafe", pin: "agy-cli/y\r\nOther: unsafe" })
+  assert.deepEqual((await list()).map(a => a.pin), ["agy-cli/x", null])
+}))
 
 test("model choices and counts use the selected accounts' advertised models", fixture(async ({ manager, calls }) => {
   const { models } = await manager.testmodels({ ids: ["A", "B"] })

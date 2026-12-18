@@ -196,7 +196,7 @@ export function createAccountAPI(enrollment, web, webKey) {
     // only report the same account, never a replacement under that email.
     const confirmed = new Map()
     if (users.some(user => !bound.get(user.toLowerCase())?.proxy_bound)) {
-      const accounts = await enrollment.accounts().catch(() => [])
+      const accounts = await enrollment.accounts(false).catch(() => [])
       for (const { user, id } of accounts) {
         const key = user.toLowerCase()
         const expected = ctx.before.get(key)?.id ?? bound.get(key)?.id
@@ -211,7 +211,7 @@ export function createAccountAPI(enrollment, web, webKey) {
       return { status, ...confirmed.get(key), proxy_bound: false,
         error: status === "exists" ? "账号已存在，未能确认代理绑定，请核对" : "已导入，未能确认代理绑定，请核对" }
     })
-    return { proxy_id: ctx.proxyId, verification_proxy: files.length ? "provider_default" : "skipped", results }
+    return { provider: ctx.provider, proxy_id: ctx.proxyId, verification_proxy: files.length ? "provider_default" : "skipped", results }
   }
   async function handle(req, path) {
     if (req.method === "GET" && path === "/proxies") return { data: await enrollment.proxies() }

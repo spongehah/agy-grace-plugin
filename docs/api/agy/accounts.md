@@ -37,7 +37,7 @@
 ```json
 {
   "data": [
-    {"id":"abc123","user":"user@example.com","name":"工作账号","plan":"Google AI Pro","on":true,"proxy_id":"px123"}
+    {"id":"abc123","user":"user@example.com","name":"工作账号","plan":"Google AI Pro","on":true,"proxy_id":"px123","pin":"agy-cli/0123456789abcdef"}
   ]
 }
 ```
@@ -48,15 +48,20 @@
 
 ### 指定网关请求使用的账号
 
-向 Magpie 网关发送模型请求时，如果登录名在候选账号中唯一，可直接将文件导入结果的 `results[].user`、OAuth 完成结果的 `user` 或账号查询的 `data[].user` 作为请求头的值。下例使用账号的登录邮箱。
+`GET /v1/agy/accounts` 的 `data[].pin` 和 `POST /v1/agy/accounts/import` 的 `results[].pin` 来自 Magpie 网关账号列表。Grace 按实际供应商和原登录名唯一匹配账号，原样返回网关提供的字符串。**不要用 Grace 的 `id` 或 `account_id` 拼接 `pin`**，它们可能与网关的账号 ID 不同。
+
+向 Magpie 网关发送模型请求时，用有相应权限的网关密钥认证，并将返回的 `pin` 作为 `X-Magpie-Account` 请求头的值。下面使用上方查询结果指定账号。
 
 ```http
-X-Magpie-Account: user@example.com
+Authorization: Bearer <MAGPIE_GATEWAY_KEY>
+X-Magpie-Account: agy-cli/0123456789abcdef
 ```
 
-若不同供应商有同名账号，建议使用网关返回的 `pin`。用有权查询账号的网关密钥请求 Magpie 网关的 `GET /v1/magpie/accounts?provider=agy-cli`，按实际供应商 ID、`kind=account` 和原登录名 `user` 唯一匹配，再把该行的 `pin` 原样用作 `X-Magpie-Account`。若供应商 ID 为 `agy-cli-plugin`，相应替换查询参数。没有唯一匹配时请先核对账号，勿拼接 Grace 的 `account_id`，它可能与网关账号 ID 不同。
+Grace API Key 仅供调用 Grace 接口。若登录名在候选账号中唯一，网关也接受原登录名 `user`。指定账号无法服务时，网关不会自动改用其他账号。
 
-此请求头用于网关模型请求。仍需使用有相应权限的网关密钥，Grace API Key 仅供调用 Grace 接口。指定账号无法服务时，网关不会自动改用其他账号。
+调用方可按实例和账号 ID 保存 `pin`，无需每次推理前查询。网关暂不可用、查询超过 3 秒、无法唯一匹配或无法确认账号身份时，`pin` 为 `null`。请稍后重新查询 `GET /accounts`，无需重新导入。OAuth 响应不含 `pin`，登录完成后也可通过此查询获取。取得 `pin` 不代表登录凭据已通过验证。
+
+如需对照原始数据，可用有权查询账号的网关密钥访问 Magpie 网关的 `GET /v1/magpie/accounts?provider=agy-cli`。若实际供应商 ID 为 `agy-cli-plugin`，请相应替换查询参数。
 
 ## 指定代理
 
@@ -220,7 +225,7 @@ Grace 只用 agy 原生记录顶层的 `id_token_email` 匹配本机可见的 ag
 
 | 去重后的记录 | 处理方式 |
 | --- | --- |
-| 全部在本机匹配 | 跳过导入队列和 Magpie Web 导入，直接核对账号代理。即使队列已满或仍在等待 OAuth 授权，也可处理。 |
+| 全部在本机匹配 | 跳过导入队列和 Magpie Web 导入，直接核对账号代理，仅向本机网关查询 `pin`。即使队列已满或仍在等待 OAuth 授权，也可处理。 |
 | 邮箱未匹配、遗漏邮箱或使用旧版 Antigravity 格式 | 进入导入队列，轮到执行时重新匹配。仍需宿主处理的记录交给 Magpie Web。 |
 | 同一批既有匹配项也有未匹配项 | 整批按一个请求排队。执行时只向 Magpie Web 发送未匹配项，随后合并本机匹配项和上游成功项，统一绑定一次代理。队列已满或排队超时时，整批都不会写入账号或代理。 |
 
@@ -234,7 +239,7 @@ Grace 只用 agy 原生记录顶层的 `id_token_email` 匹配本机可见的 ag
 
 ### 判断导入结果
 
-HTTP 200 可能表示全部成功、部分成功或全部失败。本机匹配与排队导入使用相同的结果格式。`account_id` 对应 [`GET /accounts`](#查询代理和账号) 中的 `id`，`user` 为本机保存的原登录名。无法确认身份时省略这两个字段。
+HTTP 200 可能表示全部成功、部分成功或全部失败。本机匹配与排队导入使用相同的结果格式。`account_id` 对应 [`GET /accounts`](#查询代理和账号) 中的 `id`，`user` 为本机保存的原登录名。每种状态的结果都含 [`pin`](#指定网关请求使用的账号) 字段。无法确认身份时省略 `account_id` 和 `user`，并返回 `"pin": null`。
 
 若全部在本机匹配，响应中的 `verification_proxy` 为 `skipped`。
 
@@ -243,7 +248,7 @@ HTTP 200 可能表示全部成功、部分成功或全部失败。本机匹配�
   "proxy_id": "px123",
   "verification_proxy": "skipped",
   "results": [
-    {"status":"exists","user":"user@example.com","account_id":"abc123","proxy_bound":true}
+    {"status":"exists","user":"user@example.com","account_id":"abc123","pin":"agy-cli/0123456789abcdef","proxy_bound":true}
   ]
 }
 ```
@@ -259,16 +264,17 @@ HTTP 200 可能表示全部成功、部分成功或全部失败。本机匹配�
       "status": "exists",
       "account_id": "abc123",
       "user": "user@example.com",
+      "pin": "agy-cli/0123456789abcdef",
       "proxy_bound": false,
       "error": "账号已存在，未能确认代理绑定，请核对"
     },
-    {"status":"added","user":"new@example.com","account_id":"abc789","proxy_bound":true},
-    {"status":"failed","proxy_bound":false,"error":"invalid_grant: Token has been expired or revoked."}
+    {"status":"added","user":"new@example.com","account_id":"abc789","pin":null,"proxy_bound":true},
+    {"status":"failed","pin":null,"proxy_bound":false,"error":"invalid_grant: Token has been expired or revoked."}
   ]
 }
 ```
 
-顶层 `proxy_id` 表示本次选择或保存的代理。请逐项检查 `proxy_bound`，并通过 `GET /accounts` 核对当前代理。
+顶层 `proxy_id` 表示本次选择或保存的代理。请逐项检查 `proxy_bound`，并通过 `GET /accounts` 核对当前代理。网关标识与代理绑定分别确认，第二项的 `pin` 为 `null` 不影响其绑定结果。
 
 `verification_proxy: "provider_default"` 表示需要校验时使用 agy-cli 供应商已有的代理，未配置时沿用全局设置。即便传入 `proxy_id: "direct"`，它也只指定导入后的账号代理，无法强制首次文件校验直连。
 

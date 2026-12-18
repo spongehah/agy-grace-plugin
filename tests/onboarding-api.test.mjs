@@ -45,6 +45,7 @@ const fixture = run => async () => {
       },
     }
     const enrollment = {
+      async withPins(provider, items) { return items.map(item => ({ ...item, pin: null })) },
       async accounts() { calls.reads++; return [account] },
       async proxies() { calls.reads++; return [proxy] },
       async prepare(id) {

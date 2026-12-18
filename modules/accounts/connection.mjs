@@ -1,4 +1,5 @@
 import { problem } from "../../core/gateway.mjs"
+import { gatewayLogins } from "./pins.mjs"
 
 function chatModel(row, provider) {
   if (typeof row?.id !== "string" || !row.id.startsWith(provider + "/") || (row.owned_by && row.owned_by !== provider)) return
@@ -13,19 +14,11 @@ export function connectionTests(gateway, resolve) {
   // A long batch can outlive changes to the account pool. Recheck the pin
   // before each billed request rather than trusting the dialog's snapshot.
   async function catalog(provider, logins) {
-    const wanted = new Set(logins.map(l => l.key))
+    const accounts = gatewayLogins(provider, await gateway.accounts(provider))
     const rows = new Map()
-    for (const row of await gateway.accounts(provider)) {
-      if (row?.provider !== provider || row.kind !== "account" || typeof row.user !== "string" || !row.id ||
-          row.pin !== provider + "/" + row.id) continue
-      // The gateway and logins.json can assign different IDs to a plugin slot.
-      // Match the raw login, never an alias, and only send the gateway's own pin.
-      const key = row.user.trim().toLowerCase()
-      if (!wanted.has(key)) continue
-      if (rows.has(key)) {
-        rows.set(key, null)
-        continue
-      }
+    for (const { key } of logins) {
+      const row = accounts.get(key)
+      if (!row) continue
       const models = new Map()
       for (const item of row.models ?? []) {
         const model = chatModel(item, provider)

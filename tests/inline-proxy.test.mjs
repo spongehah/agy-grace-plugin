@@ -16,7 +16,7 @@ const login = { id: "new-id", user: "New@example.com", home: "agy-cli#new", agen
 const file = { token: { refresh_token: "private-refresh" }, id_token_email: login.user }
 const config = { enabled: true, web_url: "http://127.0.0.1:3430", web_key: "private-web", api_key: "A_".repeat(20) }
 
-async function fixture(t, proxies = []) {
+async function fixture(t, proxies = [], listAccounts = () => []) {
   const directory = await mkdtemp(join(tmpdir(), "grace-inline-"))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const save = (name, data) => writeFile(join(directory, name + ".json"), JSON.stringify(data))
@@ -53,7 +53,14 @@ async function fixture(t, proxies = []) {
     },
   }
   const store = createStore(directory)
-  const manager = createManager(store, { live: async () => null }, directory)
+  const lookups = []
+  const manager = createManager(store, {
+    live: async () => null,
+    async accounts(...args) {
+      lookups.push(args)
+      return listAccounts()
+    },
+  }, directory)
   const api = createExternalAPI(manager.enrollment, { directory, webFactory: () => web })
   await api.configure(config)
 
@@ -70,7 +77,16 @@ async function fixture(t, proxies = []) {
   async function snapshot() {
     return { files: (await readdir(directory)).sort(), settings: await load("settings"), providers: await load("providers") }
   }
-  return { post, load, snapshot, calls, store, save, web, publish, api, directory }
+  async function getAccounts() {
+    const response = await api.handle(new Request("http://127.0.0.1:3487/v1/agy/accounts", {
+      headers: { authorization: "Bearer " + config.api_key },
+    }))
+    assert.equal(response.status, 200)
+    const { data } = await response.json()
+    assert.doesNotMatch(JSON.stringify(data), /private-|refresh_token/)
+    return data
+  }
+  return { post, load, snapshot, calls, store, save, web, publish, api, directory, getAccounts, lookups }
 }
 
 linux("unlabelled proxy credentials, login tokens and keys are not copied into import errors", async t => {
@@ -362,9 +378,78 @@ linux("neither a legacy accountId nor an email-shaped display alias bypasses val
 
 const otherLogin = { ...login, id: "other-id", user: "other@example.com", home: "agy-cli#other" }
 const otherFile = { token: { refresh_token: "private-other" }, id_token_email: otherLogin.user }
+const gatewayRow = (user, id, provider = "agy-cli") => ({
+  user, id, provider, kind: "account", pin: provider + "/" + id, label: "private-label",
+})
+const firstPin = gatewayRow(" new@EXAMPLE.COM ", "abcdef0123456789")
+const otherPin = gatewayRow(otherLogin.user, "0123456789abcdef")
+
+linux("account pins use the gateway's provider and raw login, including disabled accounts", async t => {
+  const provider = "agy-cli-plugin"
+  const target = { ...gatewayRow(firstPin.user, firstPin.id, provider), on: false }
+  const second = gatewayRow(otherLogin.user, otherPin.id, provider)
+  const { publish, save, getAccounts, lookups } = await fixture(t, [saved], () => [
+    target, second, firstPin, gatewayRow("Work", "alias", provider),
+    { ...gatewayRow(login.user, "not-an-account", provider), kind: "key" },
+  ])
+  await save("providers", { providers: [
+    { id: "agy-cli", chat: "https://custom.example", key: "private-custom" },
+    { id: provider, accountNames: { "new@example.com": "Work" } },
+  ] })
+  await publish([otherLogin, { ...login, on: false }])
+  const rows = await getAccounts()
+  const disabled = rows.find(row => row.id === login.id)
+  assert.equal(disabled.name, "Work")
+  assert.equal(disabled.on, false)
+  assert.equal(disabled.pin, target.pin)
+  assert.equal(rows.find(row => row.id === otherLogin.id).pin, second.pin)
+  assert.deepEqual(lookups, [[provider, false]])
+})
+
+linux("ambiguous, mismatched and unavailable pins leave account listing and local imports usable", async t => {
+  let matches
+  const { publish, getAccounts, post, calls, lookups } = await fixture(t, [saved], () => {
+    if (!matches) throw new Error("private-gateway-error")
+    return matches
+  })
+  await publish()
+  for (const rows of [[firstPin, gatewayRow(login.user, otherPin.id)], [{ ...firstPin, pin: otherPin.pin }], null]) {
+    matches = rows
+    assert.equal((await getAccounts())[0].pin, null)
+    const result = await post("accounts/import", { proxy_id: "jp", files: [file] })
+    assert.equal(result.verification_proxy, "skipped")
+    assert.deepEqual(result.results, [
+      { status: "exists", user: login.user, account_id: login.id, proxy_bound: true, pin: null },
+    ])
+  }
+  assert.deepEqual(calls, [])
+  assert.equal(lookups.length, 6)
+})
+
+linux("a slow gateway pin lookup does not hold the Web import slot", async t => {
+  let release, started
+  const gate = new Promise(resolve => { release = resolve })
+  const ready = new Promise(resolve => { started = resolve })
+  const { post, api, web } = await fixture(t, [saved], async () => {
+    started()
+    await gate
+    return [firstPin]
+  })
+  await api.configure({ section: "queue", queue_limit: 0 })
+  const pending = post("accounts/import", { proxy_id: "jp", files: [file] })
+  try {
+    await ready
+    assert.equal(api.inUse(), false)
+    web.importFiles = async () => [{ status: "failed", error: "invalid_grant" }]
+    const second = await post("accounts/import", { proxy_id: "jp", files: [otherFile] })
+    assert.equal(second.results[0].pin, null)
+    assert.equal(second.results[0].status, "failed")
+  } finally { release() }
+  assert.equal((await pending).results[0].pin, firstPin.pin)
+})
 
 linux("a local match returns the same account identity fields as an upstream import", async t => {
-  const { publish, post, web, save, load } = await fixture(t, [saved])
+  const { publish, post, web, save, load, lookups } = await fixture(t, [saved], () => [firstPin, otherPin])
   const providers = await load("providers")
   providers.providers[0].accountNames = { "new@example.com": "Work" }
   await save("providers", providers)
@@ -376,9 +461,10 @@ linux("a local match returns the same account identity fields as an upstream imp
   }
   const send = async () => (await post("accounts/import", { proxy_id: "jp", files: [file] })).results[0]
   const added = await send()
-  assert.deepEqual(added, { status: "added", user: login.user, account_id: login.id, proxy_bound: true })
+  assert.deepEqual(added, { status: "added", user: login.user, account_id: login.id, proxy_bound: true, pin: firstPin.pin })
   assert.deepEqual(await send(), { ...added, status: "exists" })
   assert.equal(imports, 1)
+  assert.deepEqual(lookups, [["agy-cli", false], ["agy-cli", false]])
 })
 
 linux("a confirmed existing login keeps its identity when its proxy binding fails", async t => {
@@ -389,9 +475,22 @@ linux("a confirmed existing login keeps its identity when its proxy binding fail
   const { results } = await post("accounts/import", { proxy_id: "jp", files: [file] })
   const { error, ...row } = results[0]
   assert.ok(error)
-  assert.deepEqual(row, { status: "exists", user: login.user, account_id: login.id, proxy_bound: false })
+  assert.deepEqual(row, { status: "exists", user: login.user, account_id: login.id, proxy_bound: false, pin: null })
   assert.deepEqual(await load("providers"), before)
   assert.deepEqual(calls, [])
+})
+
+linux("a confirmed upstream update can have a pin even when the local binding fails", async t => {
+  const { publish, post, store, web, lookups } = await fixture(t, [saved], () => [firstPin])
+  await publish()
+  web.importFiles = async () => [{ status: "updated", user: login.user }]
+  store.update = async () => { throw new Error("private-write-failure") }
+  const { results } = await post("accounts/import", { proxy_id: "jp", files: [{ token: file.token }] })
+  assert.equal(results[0].status, "updated")
+  assert.equal(results[0].proxy_bound, false)
+  assert.equal(results[0].account_id, login.id)
+  assert.equal(results[0].pin, firstPin.pin)
+  assert.deepEqual(lookups, [["agy-cli", false]])
 })
 
 linux("a replacement login is not reported as the original after a binding conflict", async t => {
@@ -406,6 +505,7 @@ linux("a replacement login is not reported as the original after a binding confl
   assert.equal(results[0].proxy_bound, false)
   assert.equal(results[0].account_id, undefined)
   assert.equal(results[0].user, undefined)
+  assert.equal(results[0].pin, null)
   assert.deepEqual(calls, [])
 })
 
@@ -446,7 +546,7 @@ linux("queued mixed imports do not send a replaced local login to Web", async t 
 })
 
 linux("mixed nested files send only unknown and unnamed logins and merge results in deduplicated order", async t => {
-  const { publish, post, web, load, calls } = await fixture(t, [saved])
+  const { publish, post, web, load, calls, lookups } = await fixture(t, [saved], () => [firstPin, otherPin])
   await publish()
   const unnamed = { token: { refresh_token: "private-unnamed" } }
   web.importFiles = async (provider, texts) => {
@@ -464,6 +564,8 @@ linux("mixed nested files send only unknown and unnamed logins and merge results
   assert.deepEqual(result.results.map(row => [row.status, row.account_id, row.proxy_bound]), [
     ["added", otherLogin.id, true], ["exists", login.id, true], ["failed", undefined, false],
   ])
+  assert.deepEqual(result.results.map(row => row.pin), [otherPin.pin, firstPin.pin, null])
+  assert.deepEqual(lookups, [["agy-cli", false]])
   assert.deepEqual((await load("providers")).providers[0].accountProxies,
     { "other@example.com": "direct", "new@example.com": "direct" })
 })

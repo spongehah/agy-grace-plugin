@@ -1,5 +1,6 @@
 import { problem } from "../../core/gateway.mjs"
 import { maskValues } from "../../core/diagnostic.mjs"
+import { gatewayLogins } from "../accounts/pins.mjs"
 import { deleteProxies, importOne, listProxies, planOne } from "../proxies/service.mjs"
 
 const userKey = user => user.trim().toLowerCase()
@@ -36,19 +37,30 @@ function loginURL(url, proxy) {
 }
 
 // Expose only account identifiers and proxy references, never raw login records.
-export function createEnrollment(snapshot, config, assignProxy, writeProxies) {
+export function createEnrollment(snapshot, config, assignProxy, writeProxies, gateway) {
   async function proxies() {
     const { settings, providers } = await config()
     return listProxies(settings, providers).map(({ id, name }) => ({ id, name }))
   }
 
-  async function accounts() {
+  async function withPins(provider, items) {
+    let logins
+    if (items.some(item => item.user)) {
+      // A catalog miss must not turn a committed import into a retry.
+      try { logins = gatewayLogins(provider, await gateway.accounts(provider, false)) }
+      catch { /* The gateway may be offline or unavailable to this key. */ }
+    }
+    return items.map(item => ({ ...item, pin: logins?.get(userKey(item.user ?? ""))?.pin ?? null }))
+  }
+
+  async function accounts(includePins = true) {
     const { rows, provider, settings } = await snapshot()
-    return rows.map(({ id, user, key, on, plan }) => {
+    const items = rows.map(({ id, user, key, on, plan }) => {
       const choice = provider.accountProxies?.[key] || provider.proxy || settings.proxy || ""
       return { id, user, name: provider.accountNames?.[key] || user, on, plan: plan || "",
         proxy_id: choice.startsWith("@") ? choice.slice(1) : choice === "direct" ? "direct" : null }
     })
+    return includePins ? withPins(provider.id, items) : items
   }
 
   async function prepare(proxy, oauth = false) {
@@ -158,5 +170,5 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies) {
     })
   }
 
-  return { proxies, accounts, prepare, check, bind }
+  return { proxies, accounts, withPins, prepare, check, bind }
 }

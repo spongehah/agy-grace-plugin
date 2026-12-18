@@ -34,6 +34,7 @@ const fixture = run => async () => {
   const directory = await mkdtemp(join(tmpdir(), "grace-remote-"))
   const state = { current: true, reads: 0 }
   const enrollment = {
+    async withPins(provider, items) { return items.map(item => ({ ...item, pin: null })) },
     async accounts() { state.reads++; return [user] },
     async prepare(proxyId) { return { provider: "agy-cli", proxyId, before: new Map() } },
   }

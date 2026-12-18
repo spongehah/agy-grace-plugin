@@ -1,0 +1,282 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { createOnboarding } from "../modules/onboarding/api.mjs"
+import { handler } from "../server.mjs"
+
+const config = {
+  enabled: true, web_url: "http://127.0.0.1:3430",
+  web_key: "W".repeat(32), api_key: "A_".repeat(20),
+}
+const authURL = "https://accounts.google.com/o/oauth2/v2/auth?state=test"
+const choice = { proxy_id: "px1" }
+const account = { id: "a", user: "a@x" }
+const proxy = { id: "px1", name: "Tokyo" }
+const file = JSON.stringify({ token: { refresh_token: "private-refresh" }, id_token_email: account.user })
+
+function redacted(value) {
+  assert.doesNotMatch(JSON.stringify(value), /private-|native1|magpie_web_|W{32}|(?:A_){20}|refresh_token|plugin-auth/)
+}
+
+const fixture = run => async () => {
+  const directory = await mkdtemp(join(tmpdir(), "grace-onboarding-"))
+  try {
+    const calls = { starts: [], callbacks: [], cancellations: [], imports: [], bindings: [], reads: 0 }
+    // The upstream response deliberately carries data that must never cross the API boundary.
+    const flow = { id: "native1", agent: "agy-cli", state: "waiting", url: authURL, pasteCode: true,
+      proxy: "http://private-user:private-pass@proxy.test", cookie: "magpie_web_3430=private-cookie" }
+    const web = {
+      async verify() {},
+      async start(value) { calls.starts.push(value); return { ...flow } },
+      async status(id) { assert.equal(id, flow.id); return { ...flow } },
+      async callback(id, value) {
+        calls.callbacks.push([id, value])
+        Object.assign(flow, { state: "done", user: account.user })
+      },
+      async cancel(id) { calls.cancellations.push(id); flow.state = "canceled" },
+      async importFiles(provider, files) {
+        calls.imports.push([provider, files])
+        return [
+          { status: "added", user: account.user, auth: "private-auth" },
+          { status: "failed", user: "b@x", error: "private-upstream" },
+        ]
+      },
+    }
+    const enrollment = {
+      async accounts() { calls.reads++; return [account] },
+      async proxies() { calls.reads++; return [proxy] },
+      async prepare(id) {
+        assert.equal(id, choice.proxy_id)
+        return { provider: "agy-cli", choice: "@px1", proxyId: id }
+      },
+      async check(ctx) { assert.equal(ctx.choice, "@px1") },
+      async bind(ctx, users, oauth) {
+        calls.bindings.push([ctx.choice, users, !!oauth])
+        return new Map([[account.user, { id: account.id, proxy_bound: true }]])
+      },
+    }
+    function webFactory({ web_url, web_key }) {
+      assert.equal(web_url, config.web_url)
+      assert.equal(web_key, config.web_key)
+      return web
+    }
+    const api = createOnboarding(enrollment, { directory, webFactory })
+    async function request(path, body, headers = {}) {
+      const host = "127.0.0.1:3487"
+      const auth = { authorization: "Bearer " + config.api_key, ...headers }
+      if (!auth.authorization) delete auth.authorization
+      const req = new Request("http://" + host + "/v1/agy/" + path, {
+        method: body === undefined ? "GET" : "POST", body: JSON.stringify(body),
+        headers: { host, "content-type": "application/json", ...auth },
+      })
+      const res = await api.handle(req)
+      const raw = await res.text()
+      assert.equal(res.headers.get("set-cookie"), null)
+      redacted([raw, [...res.headers]])
+      return { status: res.status, body: raw && JSON.parse(raw) }
+    }
+    async function ok(path, body) {
+      const res = await request(path, body)
+      assert.equal(res.status, 200, JSON.stringify(res.body))
+      return res.body
+    }
+    await run({ api, request, ok, calls, web, flow, directory, enrollment })
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+test("onboarding starts disabled, accepts only its own bearer and refuses browser requests", fixture(async ({ api, request, ok, calls }) => {
+  assert.equal((await api.configure()).enabled, false)
+  assert.equal((await request("accounts")).status, 401)
+  redacted(await api.configure(config))
+  const current = await api.configure()
+  assert.equal(current.enabled, true)
+  redacted(current)
+  for (const authorization of ["", "Bearer " + config.web_key, "Bearer " + "X".repeat(40)]) {
+    assert.equal((await request("accounts", undefined, { authorization })).status, 401)
+  }
+  for (const origin of ["null", "https://example.test"]) {
+    assert.equal((await request("oauth/start", choice, { origin })).status, 403)
+  }
+  assert.equal(calls.reads, 0)
+  assert.deepEqual(calls.starts, [])
+  assert.deepEqual((await ok("accounts")).data, [account])
+  assert.deepEqual((await ok("proxies")).data, [proxy])
+  redacted(await api.configure({ enabled: false }))
+  assert.equal((await request("proxies")).status, 401)
+  assert.equal(calls.reads, 2)
+}))
+
+test("page credentials cannot call the external routes and the API key cannot configure them", fixture(async ({ api }) => {
+  const session = "d".repeat(64)
+  const host = "127.0.0.1:3487"
+  const serve = handler({}, session, 3487, api)
+  const send = (path, headers, body) => serve(new Request("http://" + host + path, {
+    headers: { host, "content-type": "application/json", ...headers },
+    method: body ? "POST" : "GET", body: body && JSON.stringify(body),
+  }))
+  const ui = { "X-Grace-Session": session, origin: "null" }
+  const machine = { authorization: "Bearer " + config.api_key, "sec-fetch-mode": "cors" }
+  assert.equal((await send("/api/onboarding", machine, config)).status, 403)
+  const response = await send("/api/onboarding", ui, config)
+  assert.equal(response.status, 200)
+  redacted(await response.json())
+  assert.equal((await send("/v1/agy/accounts", ui)).status, 403)
+  const listing = await send("/v1/agy/accounts", machine)
+  assert.equal(listing.headers.get("access-control-allow-origin"), null)
+  assert.deepEqual(await listing.json(), { data: [account] })
+  assert.equal((await send("/api/state", machine)).status, 403)
+  assert.equal((await send("/v1/agy/admin", machine)).status, 404)
+}))
+
+test("a failed Web key verification leaves the previous configuration usable", fixture(async ({ api, web, ok }) => {
+  await api.configure(config)
+  web.verify = async () => { throw new Error("fixture rejected") }
+  await assert.rejects(api.configure({ ...config, api_key: "x".repeat(32) }))
+  assert.deepEqual(await ok("accounts"), { data: [account] })
+}))
+
+test("a mismatched OAuth flow never receives a code, and revocation cancels the pending flow", fixture(async ({ api, request, ok, web, calls, flow }) => {
+  await api.configure(config)
+  const start = await ok("oauth/start", choice)
+  web.status = async () => ({ ...flow, agent: "wrong" })
+  const result = await request("oauth/" + start.session_id + "/callback", { code: "private-code" })
+  assert.equal(result.status, 502)
+  assert.deepEqual(calls.callbacks, [])
+  await api.configure({ enabled: false })
+  assert.deepEqual(calls.cancellations, ["native1"])
+}))
+
+test("an account saved before a binding conflict is explicitly reported and never replayed", fixture(async ({ api, ok, enrollment, calls }) => {
+  await api.configure(config)
+  enrollment.bind = async () => { throw new Error("private-path") }
+  const { session_id } = await ok("oauth/start", choice)
+  const done = await ok("oauth/" + session_id + "/callback", { code: "private-code" })
+  assert.equal(done.status, "done")
+  assert.equal(done.proxy_bound, false)
+  assert.ok(done.error)
+  assert.deepEqual(await ok("oauth/" + session_id), done)
+  assert.equal(calls.callbacks.length, 1)
+  const result = await ok("accounts/import", { ...choice, files: [JSON.parse(file)] })
+  assert.equal(result.results[0].status, "added")
+  assert.equal(result.results[0].proxy_bound, false)
+  assert.ok(result.results[0].error)
+  assert.equal(calls.imports.length, 1)
+}))
+
+test("the API key stays separate from Web credentials and is only stored as a digest", fixture(async ({ api, request, directory }) => {
+  for (const api_key of [undefined, "short", config.web_key]) {
+    await assert.rejects(api.configure({ ...config, api_key }), { status: 400 })
+  }
+  await api.configure(config)
+  const file = join(directory, "onboarding.json")
+  assert.equal((await stat(file)).mode & 0o777, 0o600)
+  assert.ok(!(await readFile(file, "utf8")).includes(config.api_key))
+  const replacement = "B".repeat(32)
+  await api.configure({ enabled: true, web_url: config.web_url, api_key: replacement })
+  assert.equal((await request("accounts")).status, 401)
+  assert.equal((await request("accounts", undefined, { authorization: "Bearer " + replacement })).status, 200)
+}))
+
+test("one pending OAuth flow owns the selected proxy and its callback finishes only once", fixture(async ({ api, request, ok, calls }) => {
+  await api.configure(config)
+  const start = await ok("oauth/start", choice)
+  assert.equal(start.status, "waiting")
+  assert.equal(start.auth_url, authURL)
+  assert.ok(start.session_id)
+  const path = "oauth/" + start.session_id
+  assert.equal((await ok(path)).status, "waiting")
+  assert.equal((await request("oauth/start", choice)).status, 409)
+  assert.equal((await request("accounts/import", { ...choice, files: [file] })).status, 409)
+  assert.deepEqual(calls.imports, [])
+  assert.deepEqual(calls.starts, ["@px1"])
+  const callback = () => request(path + "/callback", { code: "private-code" })
+  const replies = await Promise.all([callback(), callback()])
+  assert.ok(replies.some(r => r.status === 200))
+  const done = await ok(path)
+  assert.equal(done.status, "done")
+  assert.equal(done.user, account.user)
+  assert.equal(done.proxy_bound, true)
+  await callback()
+  assert.deepEqual(calls.callbacks, [["native1", "private-code"]])
+  assert.deepEqual(calls.bindings, [["@px1", [account.user], true]])
+}))
+
+test("installing flows accept a redirect URL only after the login is waiting", fixture(async ({ api, request, ok, flow, calls }) => {
+  await api.configure(config)
+  Object.assign(flow, { state: "installing", url: "" })
+  const start = await ok("oauth/start", choice)
+  const path = "oauth/" + start.session_id
+  assert.equal(start.status, "installing")
+  const url = "https://accounts.google.com/callback?code=private-code&state=test"
+  assert.equal((await request(path + "/callback", { url })).status, 409)
+  assert.equal((await request("oauth/not-current/callback", { url })).status, 404)
+  Object.assign(flow, { state: "waiting", url: authURL })
+  assert.equal((await ok(path)).auth_url, authURL)
+  assert.equal((await request(path + "/callback", { code: "private-a\nprivate-b" })).status, 400)
+  assert.deepEqual(calls.callbacks, [])
+  assert.equal((await ok(path + "/callback", { url })).status, "done")
+  assert.deepEqual(calls.callbacks, [["native1", url]])
+}))
+
+test("a failed sign-in never discloses upstream errors or binds a proxy", fixture(async ({ api, ok, web, flow, calls }) => {
+  await api.configure(config)
+  const { session_id } = await ok("oauth/start", choice)
+  web.callback = async () => {
+    Object.assign(flow, { state: "failed", error: "private-details" })
+    throw new Error("private-upstream")
+  }
+  const result = await ok("oauth/" + session_id + "/callback", { code: "private-bad-code" })
+  assert.equal(result.status, "failed")
+  assert.ok(result.error)
+  assert.deepEqual(calls.bindings, [])
+}))
+
+test("cancellation stops the waiting Web sign-in and prevents callback replay", fixture(async ({ api, request, ok, calls }) => {
+  await api.configure(config)
+  const { session_id } = await ok("oauth/start", choice)
+  const path = "oauth/" + session_id
+  assert.equal((await ok(path + "/cancel", {})).status, "canceled")
+  await request(path + "/callback", { code: "private-code" })
+  assert.deepEqual(calls.cancellations, ["native1"])
+  assert.deepEqual(calls.callbacks, [])
+  assert.deepEqual(calls.bindings, [])
+}))
+
+test("file import binds only successful users and never returns raw credentials or vendor errors", fixture(async ({ api, calls, ok }) => {
+  await api.configure(config)
+  const files = [file, JSON.stringify({ token: { refresh_token: "private-second" }, id_token_email: "b@x" })]
+  const { results } = await ok("accounts/import", { ...choice, files })
+  assert.equal(results.length, 2)
+  assert.equal(results[0].status, "added")
+  assert.equal(results[0].user, account.user)
+  assert.equal(results[0].proxy_bound, true)
+  assert.equal(results[1].status, "failed")
+  assert.notEqual(results[1].proxy_bound, true)
+  assert.deepEqual(calls.imports, [["agy-cli", files]])
+  assert.deepEqual(calls.bindings, [["@px1", [account.user], false]])
+}))
+
+test("an unexpected Web exception is not reflected to the caller", fixture(async ({ api, web, request, calls }) => {
+  await api.configure(config)
+  web.importFiles = async () => { throw new Error("private-failure magpie_web_3430=private-cookie") }
+  const response = await request("accounts/import", { ...choice, files: [file] })
+  assert.ok(response.status >= 500)
+  assert.deepEqual(calls.bindings, [])
+}))
+
+test("the file endpoint rejects pasted callback URLs and oversized account lists before contacting Web", fixture(async ({ api, request, calls }) => {
+  await api.configure(config)
+  assert.equal((await request("accounts/import", { files: [file] })).status, 400)
+  assert.equal((await request("oauth/start", {})).status, 400)
+  const tooMany = Array.from({ length: 101 }, (_, i) => ({ token: { refresh_token: "private-" + i } }))
+  for (const files of [["https://example.test/?code=private-code&state=test"], [JSON.stringify(tooMany)]]) {
+    const { status } = await request("accounts/import", { ...choice, files })
+    assert.ok(status >= 400 && status < 500)
+  }
+  assert.deepEqual(calls.imports, [])
+  assert.deepEqual(calls.bindings, [])
+}))

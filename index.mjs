@@ -30,7 +30,8 @@ export default {
     if (!service && !retry) {
       const manager = createManager(createStore(directory), createGateway(), directory)
       const fetch = handler(manager, options.graceSession, port)
-      listen({ hostname: "127.0.0.1", port, idleTimeout: 90, maxRequestBodySize: 8 * 1024 * 1024, fetch }, Date.now() + 11 * 60_000)
+      // The host allows three minutes for file validation.
+      listen({ hostname: "127.0.0.1", port, idleTimeout: 210, maxRequestBodySize: 8 * 1024 * 1024, fetch }, Date.now() + 11 * 60_000)
     }
     return {}
   },

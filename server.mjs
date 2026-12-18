@@ -1,8 +1,9 @@
 import { timingSafeEqual } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { problem } from "./core/gateway.mjs"
+import { createOnboarding } from "./modules/onboarding/api.mjs"
 
-const routes = new Set(["GET state", "GET lanes", "GET usage", "GET costs", "POST proxy", "POST probe", "POST preview", "POST import",
+const routes = new Set(["GET state", "GET lanes", "GET usage", "GET costs", "GET onboarding", "POST onboarding", "POST proxy", "POST probe", "POST preview", "POST import",
   "POST toggle", "POST refresh", "POST admin", "POST testmodels", "POST testaccount", "POST saveproxy", "POST deleteproxies"])
 const types = { "index.html": "text/html", "app.css": "text/css", "app.js": "text/javascript", "account-test.js": "text/javascript" }
 // Pin the UI to this loaded handler even if Git updates its files in place.
@@ -11,7 +12,7 @@ const files = new Map(Object.entries(types).map(([name, type]) => [
   { type, body: readFileSync(new URL("./static/" + name, import.meta.url)) },
 ]))
 
-export function handler(manager, session, port) {
+export function handler(manager, session, port, onboarding = createOnboarding(manager.enrollment, { port, sessionKey: session })) {
   const headers = {
     "Content-Security-Policy": "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
@@ -27,6 +28,7 @@ export function handler(manager, session, port) {
       if ((origin && origin !== "null") || req.headers.get("host") !== "127.0.0.1:" + port) throw problem("无权访问", 403)
       const url = new URL(req.url)
       const path = url.pathname
+      if (path.startsWith("/v1/agy/")) return onboarding.handle(req)
       const file = files.get(path)
       if (file && req.method === "GET") {
         return new Response(file.body, { headers: { ...headers, "Content-Type": file.type + "; charset=utf-8" } })
@@ -48,6 +50,7 @@ export function handler(manager, session, port) {
         try { body = await req.json() } catch { throw problem("JSON 格式错误") }
         if (!body || typeof body !== "object" || Array.isArray(body)) throw problem("请求格式错误")
       }
+      if (op === "onboarding") return json(await onboarding.configure(body))
       const write = ["proxy", "import", "toggle", "admin", "saveproxy", "deleteproxies"].includes(op)
       if (write && writing) throw problem("另一项操作尚未完成，请刷新后重试", 409)
       if (write) writing = true

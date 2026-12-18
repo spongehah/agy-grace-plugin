@@ -16,7 +16,7 @@ header { padding:16px 2.6vw; gap:16px 28px; background:var(--card); border-botto
 h1, h2 { font-size:18px; letter-spacing:-.4px; margin:0; font-weight:680 }
 h1 svg { flex-shrink:0 }
 .dark h1 svg { --accent:#007865 }
-.tools { margin-left:auto; color:var(--soft); font-size:12px }
+.tools { margin-left:auto; color:var(--soft); font-size:12px; flex-wrap:wrap }
 nav { background:var(--field); border-radius:10px; padding:4px; gap:3px }
 button, input, select { font:inherit; color:inherit; accent-color:var(--accent) }
 button, select, input:not([type=checkbox]) { border:1px solid var(--line); border-radius:7px; padding:5px 10px; background:var(--card); min-height:34px }
@@ -121,6 +121,16 @@ dialog { width:min(660px, 95vw); color:var(--text); background:var(--card); bord
 dialog::backdrop { background:#10222f66 }
 dialog .bar { padding:14px 0 0 }
 dialog #body { margin-top:14px; overflow-wrap:anywhere }
+dialog[open]:has(#onboardingFields) { display:flex; flex-direction:column }
+dialog:has(#onboardingFields) #body { overflow:auto; min-height:0; padding:4px }
+#onboardingFields { display:grid; gap:13px; margin-bottom:12px }
+#onboardingFields > *, #graceKey { min-width:0 }
+#apiSummary { padding:12px; background:var(--field); border-radius:8px }
+#apiAddress { display:block; margin:6px 0; color:var(--accent); user-select:all }
+#apiStatus { margin-left:auto }
+#graceKey[type=text] { font:12px monospace; color:var(--accent); background:var(--mark) }
+#revokeAPI { justify-self:start }
+dialog:has(#revokeConfirm) #commit { background:var(--bad); border-color:var(--bad) }
 #testPrompt { display:block; width:100%; margin:3px 0; resize:vertical; font:inherit; padding:8px 10px; color:inherit; background:var(--card); border:1px solid var(--line); border-radius:7px }
 #testResults article { padding:10px 0; border-bottom:1px solid var(--line) }
 #testResults article p { white-space:pre-wrap; margin:5px 0 0 }

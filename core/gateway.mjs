@@ -13,16 +13,15 @@ async function checkDirectory(directory) {
 }
 
 // The saved credential never goes back to the frame or into plugin options.
-async function adminKey(directory) {
-  const path = join(directory, "admin.key")
+export async function readPrivate(directory, name, maxBytes = 4096) {
+  const path = join(directory, name)
   let file
   try {
     await checkDirectory(directory)
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const stat = await file.stat()
-    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid() || stat.mode & 0o077 || stat.size > 4096) return ""
-    const key = (await file.readFile("utf8")).trim()
-    return validKey(key) ? key : ""
+    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid() || stat.mode & 0o077 || stat.size > maxBytes) return ""
+    return (await file.readFile("utf8")).trim()
   } catch {
     return ""
   } finally {
@@ -30,9 +29,14 @@ async function adminKey(directory) {
   }
 }
 
+async function adminKey(directory) {
+  const key = await readPrivate(directory, "admin.key")
+  return validKey(key) ? key : ""
+}
+
 // A private temporary file keeps a failed replacement from truncating the old key.
-async function saveKey(directory, key) {
-  const target = join(directory, "admin.key")
+export async function writePrivate(directory, name, value) {
+  const target = join(directory, name)
   const temp = join(directory, "." + randomUUID() + ".tmp")
   let file
   try {
@@ -42,8 +46,12 @@ async function saveKey(directory, key) {
       if (err.code !== "ENOENT") throw err
     })
     if (previous && (!previous.isFile() || previous.uid !== process.getuid() || previous.nlink !== 1)) throw new Error()
+    if (value === null) {
+      if (previous) await unlink(target)
+      return
+    }
     file = await open(temp, "wx", 0o600)
-    await file.writeFile(key + "\n")
+    await file.writeFile(value + "\n")
     await file.sync()
     await file.close()
     await rename(temp, target)
@@ -88,7 +96,7 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
       // Check the candidate itself, even if the previous key still works.
       const state = await call("admin/providers", undefined, key)
       if (!Array.isArray(state?.providers)) throw problem("无法验证管理 API 响应，原密钥未修改", 502)
-      await saveKey(keyDirectory, key)
+      await writePrivate(keyDirectory, "admin.key", key)
       return { ok: true }
     },
     async live(id) {

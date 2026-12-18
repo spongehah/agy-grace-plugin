@@ -4,6 +4,7 @@ import { accountStatus } from "./status.mjs"
 import { periods } from "../../core/periods.mjs"
 import { createUsageReader, emptyUsage } from "./usage.mjs"
 import { connectionTests } from "./connection.mjs"
+import { createEnrollment } from "../onboarding/enrollment.mjs"
 import { createProbe, listProxies, previewImport, applyImport, saveProxy, deleteProxies } from "../proxies/service.mjs"
 
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex")
@@ -241,6 +242,10 @@ export function createManager(store, gateway, directory) {
       }
       return { results }
     }
+    return assignProxy(snap, chosen, choice)
+  }
+
+  function assignProxy(snap, chosen, choice) {
     if (typeof choice !== "string" || choice.trim() !== choice) throw problem("代理设置无效")
     if (choice.startsWith("@")) {
       if (!snap.settings.proxies?.some(x => "@" + x.id === choice)) throw stale()
@@ -289,7 +294,8 @@ export function createManager(store, gateway, directory) {
     const snap = await snapshot()
     return { provider: snap.provider.id, logins: selected(snap, ids) }
   })
-  return { state, lanes, costs, usage: stats, refresh, ...tests, probe: createProbe(store), admin: ({ key }) => gateway.configure(key),
+  const enrollment = createEnrollment(snapshot, config, assignProxy)
+  return { state, lanes, costs, usage: stats, refresh, ...tests, enrollment, probe: createProbe(store), admin: ({ key }) => gateway.configure(key),
     saveproxy: data => editProxies(data, false), deleteproxies: data => editProxies(data, true),
     preview: data => imports(data, false), import: data => imports(data, true),
     proxy: data => change(data, false), toggle: data => change(data, true) }

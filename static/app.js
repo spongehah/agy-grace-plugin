@@ -21,16 +21,18 @@ let state = {accounts:[], proxies:[], warnings:[]}, lanes, filtered = [], proxyP
 let metric = "", descending = true, loading = false, pending = false, toastTimer, lastRead = "", readError = ""
 const hours = n => n % 24 === 0 ? n / 24 + "d" : n+"h"
 
+let switchingPort = false
 async function api(path, data) {
+  if (switchingPort) throw new Error("正在切换服务端口，请稍候")
   const headers = {"X-Grace-Session":session}
   if (data) headers["Content-Type"] = "application/json"
   const response = await fetch("api/"+path, {method:data ? "POST" : "GET", headers, body:JSON.stringify(data), redirect:"error"})
-  if (response.status === 404 && ["capabilities","admin","onboarding"].includes(path)) throw new Error(serviceMismatch)
+  if (response.status === 404 && ["settings","checkport"].includes(path)) throw new Error(serviceMismatch)
   const result = await response.json().catch(() => null)
   if (!response.ok || !result) throw new Error(result?.error || "服务暂不可用，请重新打开插件")
   return result
 }
-const serviceMismatch = "插件后台尚未更新，暂时无法验证密钥。请等待进行中的请求结束，刷新整个 Magpie Web 后重试。若仍失败，请在空闲时停用再启用插件。"
+const serviceMismatch = "插件后台尚未更新，暂时无法配置插件。请等待进行中的请求结束，刷新整个 Magpie Web 后重试。若仍失败，请在空闲时停用再启用插件。"
 function notify(text) {
   clearTimeout(toastTimer)
   $("message").textContent = text
@@ -517,85 +519,6 @@ function dialog(title, html, label, submit) {
 modal.oncancel = e => { if ($("close").disabled) e.preventDefault() }
 $("close").onclick = () => modal.close()
 modal.onclose = () => { $("commit").onclick = null; $("body").replaceChildren() }
-$("adminKey").onclick = () => {
-  const note = state.admin ? "管理接口已连接。验证成功后将替换原密钥。" : "请输入具有本机管理权限的网关密钥。"
-  dialog("配置 Admin 密钥", '<p>'+note+'</p>'+
-    '<p>在 Magpie「网关 → 网关密钥」创建专用密钥，选择「⋯ → 高级 → 管理 API → 仅限本机」。</p>'+
-    '<label>Admin 密钥<input id="candidate" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴密钥，不含 Bearer 前缀"></label>'+
-    '<small>密钥保存在服务器的私有文件中，不会回显。远程配置请使用 HTTPS。</small>',
-    "验证并保存", async () => {
-      const input = $("candidate")
-      const key = input.value.trim()
-      input.value = ""
-      if (!key) throw new Error("请输入管理密钥")
-      // Never submit a secret to an old service still occupying the port.
-      const capabilities = await api("capabilities")
-      if (!capabilities.admin) throw new Error(serviceMismatch)
-      await api("admin", { key })
-      modal.close()
-      notify("管理密钥已验证并保存")
-      await reload()
-    })
-  $("candidate").focus()
-}
-
-$("onboarding").onclick = async () => {
-  $("onboarding").disabled = true
-  try {
-    // Read only status and addresses before accepting any secrets.
-    const config = await api("onboarding")
-    if (!modal.open) onboardingDialog(config)
-  } catch (e) { notify(e.message) }
-  finally { $("onboarding").disabled = false }
-}
-function onboardingDialog({enabled, web_url, endpoint}) {
-  const changed = () => $("webURL").value.trim() !== web_url
-  dialog("录入 API 设置", $("onboardingSettings").innerHTML, enabled ? "验证并保存" : "验证并启用", async () => {
-    const url = $("webURL").value.trim(), web = $("webKey").value.trim(), key = $("graceKey").value.trim()
-    const port = /^https?:\/\/(?:127\.0\.0\.1|localhost):(\d{1,5})(?:\/[^?#\\\s]*)?$/i.exec(url)?.[1]
-    if (!port || +port < 1 || +port > 65535) throw new Error("请使用 127.0.0.1 或 localhost 的 HTTP 或 HTTPS 地址，并指定端口")
-    if (!web && (!enabled || changed())) throw new Error("首次启用或修改地址时，请填写 Magpie Web Key")
-    if ((!enabled || key) && !/^[a-zA-Z0-9_-]{32,128}$/.test(key)) {
-      throw new Error("Grace API Key 需为 32–128 位，只能包含字母、数字、短横线或下划线")
-    }
-    if (key && (key === web || key === session)) throw new Error("请为录入 API 生成独立密钥")
-    const fields = $("onboardingFields").querySelectorAll("button,input")
-    fields.forEach(field => { field.disabled = true })
-    try {
-      await api("onboarding",{enabled:true,web_url:url,web_key:web,api_key:key})
-      $("webKey").value = $("graceKey").value = ""
-      modal.close()
-      notify(enabled ? "录入 API 设置已更新" : "录入 API 已启用")
-    } finally { fields.forEach(field => { field.disabled = false }) }
-  })
-  $("apiAddress").textContent = endpoint
-  $("apiStatus").textContent = enabled ? "已启用" : "未启用"
-  $("apiStatus").classList.toggle("ok",enabled)
-  $("webURL").value = web_url
-  $("webURL").oninput = () => {
-    $("webKey").placeholder = !enabled ? "填写 Web Key" : changed() ? "地址已变更，请重新输入" : "已保存，留空保留"
-  }
-  $("webURL").oninput()
-  const key = $("graceKey")
-  key.placeholder = enabled ? "留空保留，替换后旧密钥失效" : "填写或生成 32–128 位独立密钥"
-  $("generateGraceKey").onclick = () => {
-    // Only the newly generated value is visible, for manual copying in the sandbox.
-    key.type = "text"
-    key.value = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2,"0")).join("")
-    key.focus()
-    key.select()
-  }
-  key.oninput = () => { key.type = "password" }
-  $("revokeAPI").hidden = !enabled
-  $("revokeAPI").onclick = () => {
-    dialog("停用录入 API", '<p id="revokeConfirm">将删除录入 API 配置并撤销当前 Grace API Key。使用该密钥的程序将无法继续录入账号。</p>',
-      "确认停用并删除",async () => {
-        await api("onboarding",{enabled:false})
-        modal.close()
-        notify("录入 API 已停用，配置已删除")
-      })
-  }
-}
 
 function edit(action, accounts) {
   if (action==="test") return testAccounts(accounts)

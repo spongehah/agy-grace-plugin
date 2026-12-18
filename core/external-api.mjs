@@ -1,0 +1,108 @@
+import { createHash, timingSafeEqual } from "node:crypto"
+import { homedir } from "node:os"
+import { join } from "node:path"
+import { problem, readPrivate, writePrivate } from "./gateway.mjs"
+import { createWebClient, normalizeWebURL } from "./web.mjs"
+import { createAccountAPI } from "../modules/onboarding/api.mjs"
+import { defaultPort } from "./port.mjs"
+
+// Preserve existing installations. This file stores the shared Web login
+// and external API key digest, never the plain Bearer credential.
+const filename = "onboarding.json"
+const defaultURL = "http://127.0.0.1:3430"
+const keyPattern = /^[a-zA-Z0-9_-]{32,128}$/
+const hash = key => createHash("sha256").update(key).digest("hex")
+const root = "/v1"
+const unauthorized = () => problem("对外 API 未启用或密钥无效", 401)
+const json = (value, status = 200) => Response.json(value, { status, headers: {
+  "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+} })
+
+export function createExternalAPI(enrollment, { directory = join(homedir(), ".config/agy-grace-plugin"), port = defaultPort, webFactory = createWebClient, sessionKey } = {}) {
+  let runtime, busy = false
+  const endpoint = "http://127.0.0.1:" + port + root
+
+  async function read() {
+    const raw = await readPrivate(directory, filename, 8192)
+    if (!raw) return null
+    try {
+      const config = JSON.parse(raw)
+      if (/^[0-9a-f]{64}$/.test(config.hash) && config.web_key && config.web_url) return config
+    } catch { /* Invalid settings must not grant access. */ }
+    return null
+  }
+
+  // Configuration is accessible only over the paired plugin UI, not by API key.
+  async function configure(body) {
+    const stored = await read()
+    if (body === undefined) return { enabled: !!stored, web_url: stored?.web_url || defaultURL, endpoint }
+    if (busy) throw problem("对外接口操作进行中，请稍后重试", 409)
+    busy = true
+    try {
+      if (body.enabled === false) {
+        await writePrivate(directory, filename, null)
+        await runtime?.ops.discard()
+        runtime = null
+        return { enabled: false }
+      }
+      if (body.enabled !== true) throw problem("请明确启用或停用对外 API")
+      const web_url = normalizeWebURL(body.web_url)
+      const web_key = body.web_key || (stored?.web_url === web_url ? stored.web_key : "")
+      if (!web_key || typeof web_key !== "string") throw problem("请输入当前地址对应的 Web Key")
+      const key = body.api_key
+      if (key && (typeof key !== "string" || !keyPattern.test(key))) throw problem("请使用 32–128 位独立的 Grace API Key")
+      const digest = key ? hash(key) : stored?.hash
+      if (web_key === sessionKey || !digest || digest === hash(web_key) || (sessionKey && digest === hash(sessionKey))) throw problem("请设置独立的 Web Key 和 Grace API Key")
+      const admin = await readPrivate(directory, "admin.key")
+      if (admin && (hash(admin) === digest || admin === web_key)) throw problem("请勿复用 Admin Key")
+      if (key && stored?.web_key === key) throw problem("请勿复用 Web Key")
+      const config = { web_url, web_key, hash: digest }
+      const web = webFactory(config)
+      await web.verify()
+      const encoded = JSON.stringify(config)
+      if (Buffer.byteLength(encoded) > 8191) throw problem("配置过长")
+      await writePrivate(directory, filename, encoded)
+      await runtime?.ops.discard()
+      runtime = { fingerprint: hash(encoded), ops: createAccountAPI(enrollment, web) }
+      return { enabled: true, web_url, endpoint }
+    } finally { busy = false }
+  }
+
+  async function handle(req) {
+    try {
+      // Only the service-to-service API accepts a Bearer key. No browser CORS.
+      // Node's server-side fetch can set Sec-Fetch-Mode alone.
+      if (req.headers.has("origin") || req.headers.has("sec-fetch-site") || req.headers.has("sec-fetch-dest")) {
+        throw problem("对外 API 仅供服务端调用", 403)
+      }
+      const match = /^Bearer ([a-zA-Z0-9_-]{32,128})$/i.exec(req.headers.get("authorization") || "")
+      if (!match) throw unauthorized()
+      const config = await read()
+      if (!config || !timingSafeEqual(Buffer.from(config.hash), Buffer.from(hash(match[1])))) throw unauthorized()
+      const pathname = new URL(req.url).pathname
+      if (!pathname.startsWith(root + "/agy/")) throw problem("接口不存在", 404)
+      const path = pathname.slice((root + "/agy").length)
+      const fingerprint = hash(JSON.stringify(config))
+      if (runtime?.fingerprint !== fingerprint) {
+        runtime = { fingerprint, ops: createAccountAPI(enrollment, webFactory(config)) }
+      }
+      const { ops } = runtime
+      if (req.method === "GET" && (path === "/accounts" || path === "/proxies")) return json(await ops.handle(req, path))
+      if (busy) throw problem("请等待当前操作完成", 409)
+      busy = true
+      try { return json(await ops.handle(req, path)) }
+      finally { busy = false }
+    } catch (error) {
+      if (error?.status >= 400 && error.status < 600) return json({ error: error.message }, error.status)
+      return json({ error: "对外服务异常，请核实结果后重试" }, 500)
+    }
+  }
+  async function checkAdmin(candidate) {
+    const key = typeof candidate === "string" ? candidate.trim() : ""
+    const stored = await read()
+    if (key && (key === sessionKey || key === stored?.web_key || hash(key) === stored?.hash)) {
+      throw problem("请使用独立的 Admin 密钥")
+    }
+  }
+  return { configure, handle, checkAdmin, inUse: () => busy || !!runtime?.ops.active() }
+}

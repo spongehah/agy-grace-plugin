@@ -4,7 +4,7 @@
   "description": "Linux Magpie Web tools for agy-cli accounts, quota windows, usage and named proxies",
   "type": "module",
   "main": "./index.mjs",
-  "files": ["index.mjs", "server.mjs", "core", "modules", "page", "static", "README.md", "ONBOARDING.md"],
+  "files": ["index.mjs", "server.mjs", "core", "modules", "page", "static", "README.md", "docs"],
   "keywords": ["magpie-page", "magpie-plugin", "agy-cli"],
   "scripts": { "test": "bun test tests" },
   "magpie": {

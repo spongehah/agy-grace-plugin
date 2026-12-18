@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { createOnboarding } from "../modules/onboarding/api.mjs"
+import { createExternalAPI } from "../core/external-api.mjs"
 import { handler } from "../server.mjs"
 
 const config = {
@@ -62,7 +62,7 @@ const fixture = run => async () => {
       assert.equal(web_key, config.web_key)
       return web
     }
-    const api = createOnboarding(enrollment, { directory, webFactory })
+    const api = createExternalAPI(enrollment, { directory, webFactory })
     async function request(path, body, headers = {}) {
       const host = "127.0.0.1:3487"
       const auth = { authorization: "Bearer " + config.api_key, ...headers }
@@ -185,6 +185,7 @@ test("one pending OAuth flow owns the selected proxy and its callback finishes o
   await api.configure(config)
   const start = await ok("oauth/start", choice)
   assert.equal(start.status, "waiting")
+  assert.equal(api.inUse(), true)
   assert.equal(start.auth_url, authURL)
   assert.ok(start.session_id)
   const path = "oauth/" + start.session_id
@@ -198,6 +199,7 @@ test("one pending OAuth flow owns the selected proxy and its callback finishes o
   assert.ok(replies.some(r => r.status === 200))
   const done = await ok(path)
   assert.equal(done.status, "done")
+  assert.equal(api.inUse(), false)
   assert.equal(done.user, account.user)
   assert.equal(done.proxy_bound, true)
   await callback()

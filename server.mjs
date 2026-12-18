@@ -1,18 +1,22 @@
 import { timingSafeEqual } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { problem } from "./core/gateway.mjs"
-import { createOnboarding } from "./modules/onboarding/api.mjs"
+import { createExternalAPI } from "./core/external-api.mjs"
+import { checkPort, serviceProof } from "./core/port.mjs"
 
 const routes = new Set(["GET state", "GET lanes", "GET usage", "GET costs", "GET onboarding", "POST onboarding", "POST proxy", "POST probe", "POST preview", "POST import",
-  "POST toggle", "POST refresh", "POST admin", "POST testmodels", "POST testaccount", "POST saveproxy", "POST deleteproxies"])
-const types = { "index.html": "text/html", "app.css": "text/css", "app.js": "text/javascript", "account-test.js": "text/javascript" }
+  "POST toggle", "POST refresh", "POST admin", "POST testmodels", "POST testaccount", "POST saveproxy", "POST deleteproxies",
+  "GET settings", "POST settings", "POST checkport"])
+const types = { "index.html": "text/html", "app.css": "text/css", "app.js": "text/javascript", "account-test.js": "text/javascript",
+  "port.js": "text/javascript", "settings.js": "text/javascript" }
 // Pin the UI to this loaded handler even if Git updates its files in place.
 const files = new Map(Object.entries(types).map(([name, type]) => [
   "/" + (name === "index.html" ? "" : name),
   { type, body: readFileSync(new URL("./static/" + name, import.meta.url)) },
 ]))
 
-export function handler(manager, session, port, onboarding = createOnboarding(manager.enrollment, { port, sessionKey: session })) {
+export function handler(manager, session, port, external = createExternalAPI(manager.enrollment, { port, sessionKey: session })) {
+  const proof = serviceProof(session, port)
   const headers = {
     "Content-Security-Policy": "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
@@ -21,6 +25,13 @@ export function handler(manager, session, port, onboarding = createOnboarding(ma
     "Access-Control-Allow-Methods": "GET, POST",
   }
   const json = (data, status = 200) => Response.json(data, { status, headers })
+  async function settings(body) {
+    if (!body) return { ...await external.configure(), port, admin_configured: await manager.hasAdmin() }
+    if (body.section === "external") return external.configure(body)
+    if (body.section !== "admin") throw problem("未知的插件设置")
+    await external.checkAdmin(body.key)
+    return manager.admin(body)
+  }
   let writing = false
   return async function respond(req) {
     try {
@@ -28,10 +39,11 @@ export function handler(manager, session, port, onboarding = createOnboarding(ma
       if ((origin && origin !== "null") || req.headers.get("host") !== "127.0.0.1:" + port) throw problem("无权访问", 403)
       const url = new URL(req.url)
       const path = url.pathname
-      if (path.startsWith("/v1/agy/")) return onboarding.handle(req)
+      if (path.startsWith("/v1/")) return external.handle(req)
       const file = files.get(path)
       if (file && req.method === "GET") {
-        return new Response(file.body, { headers: { ...headers, "Content-Type": file.type + "; charset=utf-8" } })
+        const meta = path === "/" ? { "X-Grace-Service": proof, "Access-Control-Expose-Headers": "X-Grace-Service" } : {}
+        return new Response(file.body, { headers: { ...headers, ...meta, "Content-Type": file.type + "; charset=utf-8" } })
       }
       if (req.method === "OPTIONS") return new Response(null, { status: 204, headers })
       const token = req.headers.get("x-grace-session")
@@ -50,11 +62,22 @@ export function handler(manager, session, port, onboarding = createOnboarding(ma
         try { body = await req.json() } catch { throw problem("JSON 格式错误") }
         if (!body || typeof body !== "object" || Array.isArray(body)) throw problem("请求格式错误")
       }
-      if (op === "onboarding") return json(await onboarding.configure(body))
-      const write = ["proxy", "import", "toggle", "admin", "saveproxy", "deleteproxies"].includes(op)
+      if (op === "settings" && !body) return json(await settings())
+      const write = ["proxy", "import", "toggle", "admin", "saveproxy", "deleteproxies", "settings", "onboarding", "checkport"].includes(op)
       if (write && writing) throw problem("另一项操作尚未完成，请刷新后重试", 409)
       if (write) writing = true
-      try { return json(await manager[op](body)) }
+      try {
+        if (op === "checkport") return json(await checkPort(body.port, session, port, external))
+        if (op === "settings") return json(await settings(body))
+        // Open pages from before the unified settings dialog use these two routes.
+        if (op === "admin") return json(await settings({ section: "admin", key: body.key }))
+        if (op === "onboarding") {
+          const result = await external.configure(body)
+          if (result.endpoint) result.endpoint += "/agy"
+          return json(result)
+        }
+        return json(await manager[op](body))
+      }
       finally { if (write) writing = false }
     } catch (err) {
       return err.status ? json({ error: err.message }, err.status) : json({ error: "读取或保存失败，请检查文件与网关状态" }, 500)

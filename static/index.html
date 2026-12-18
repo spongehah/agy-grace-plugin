@@ -7,6 +7,8 @@
   <link rel="stylesheet" href="app.css">
   <script defer src="app.js"></script>
   <script defer src="account-test.js"></script>
+  <script defer src="port.js"></script>
+  <script defer src="settings.js"></script>
 </head>
 <body>
   <header>
@@ -24,8 +26,7 @@
     </nav>
     <div class="tools">
       <span id="updated"></span>
-      <button id="adminKey">管理密钥</button>
-      <button id="onboarding">录入 API</button>
+      <button id="pluginSettings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="9" cy="18" r="2"/></svg>插件设置</button>
       <button id="reload"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0 0 5M20 4v6h-6"/></svg>刷新列表</button>
     </div>
   </header>
@@ -109,33 +110,69 @@
     </section>
     <p id="note"></p>
   </main>
-  <template id="onboardingSettings">
-    <section id="onboardingFields">
-      <div id="apiSummary">
-        <div class="pair"><strong>服务端调用地址</strong><span id="apiStatus" class="tag"></span></div>
-        <code id="apiAddress"></code>
-        <small>127.0.0.1 指 Magpie 所在主机或容器。其他服务器请通过受控的 HTTPS 反向代理访问。</small>
-        <small>认证请求头为 <code>Authorization: Bearer &lt;Grace API Key&gt;</code>。远程配置请使用 HTTPS。</small>
-      </div>
-      <label>Magpie Web 地址
-        <input id="webURL" type="url" placeholder="http://127.0.0.1:3430" autocomplete="off" spellcheck="false">
-        <small>填写服务器回环地址和端口，可包含路径。不要带查询参数或密钥。</small>
-      </label>
-      <label>Magpie Web Key
-        <input id="webKey" type="password" autocomplete="new-password" spellcheck="false">
-        <small>从 Magpie Web 登录链接的 <code>?k=</code> 后复制密钥值。Admin Key 无法用于此处。</small>
-      </label>
-      <div>
-        <label for="graceKey">Grace API Key</label>
+  <template id="preferences">
+    <fieldset id="preferenceFields">
+      <section>
+        <h3><label for="servicePort">服务端口</label></h3>
         <div class="pair">
-          <input id="graceKey" type="password" autocomplete="new-password" spellcheck="false">
-          <button id="generateGraceKey">生成新密钥</button>
+          <input id="servicePort" type="number" min="1024" max="65535" inputmode="numeric" required>
+          <button id="savePort">保存端口并重载</button>
         </div>
-        <small>使用独立密钥，与 Web Key 和 Admin Key 分开。请在保存前复制新密钥，保存后无法查看。</small>
+        <small>端口范围 1024–65535。更改后可能重启 Magpie 插件宿主，请在空闲时修改，并同步更新反向代理的上游端口。</small>
+        <div id="portFeedback" role="status"></div>
+      </section>
+      <section>
+        <h3>管理密钥<span id="adminStatus" class="tag"></span></h3>
+        <div class="pair">
+          <input id="candidate" type="password" aria-label="Admin Key" autocomplete="new-password" spellcheck="false">
+          <button id="saveAdmin">验证并保存管理密钥</button>
+        </div>
+        <small>在 Magpie「网关 → 网关密钥」创建专用 Admin Key，将「高级 → 管理 API」设为「仅限本机」。</small>
+        <div id="adminFeedback" role="status"></div>
+      </section>
+      <section>
+        <h3>对外 API<span id="apiStatus" class="tag"></span></h3>
+        <div id="apiSummary">
+          服务端调用地址 <code id="apiAddress"></code>
+          <small>仅供服务器用 <code>Authorization: Bearer &lt;Grace API Key&gt;</code> 调用。回环地址指 Magpie 所在主机或容器，远程访问请使用受控的 HTTPS 反向代理。</small>
+        </div>
+        <div class="web-fields">
+          <label>Magpie Web 地址
+            <input id="webURL" type="url" placeholder="http://127.0.0.1:3430" autocomplete="off" spellcheck="false">
+            <small>填写回环地址和端口，可带路径。请去掉查询参数和密钥。</small>
+          </label>
+          <label>Magpie Web Key
+            <input id="webKey" type="password" autocomplete="new-password" spellcheck="false">
+            <small>从 Web 登录链接的 <code>?k=</code> 后复制密钥值。Admin Key 无法用于此处。</small>
+          </label>
+        </div>
+        <div>
+          <label for="graceKey">Grace API Key</label>
+          <div class="pair">
+            <input id="graceKey" type="password" autocomplete="new-password" spellcheck="false">
+            <button id="generateGraceKey">生成新密钥</button>
+          </div>
+          <small>请使用独立密钥，保存前先复制。保存后无法查看，替换后旧密钥立即失效。</small>
+        </div>
+        <div class="pair api-actions">
+          <button id="revokeAPI" class="danger" hidden>停用并删除配置</button>
+          <button id="saveExternal" class="primary"></button>
+        </div>
+        <div id="revokeConfirm" hidden>
+          删除对外 API 配置并撤销当前 Grace API Key？所有接入程序将失去访问权限，本节未保存的修改也会丢弃。
+          <div class="pair api-actions">
+            <button id="cancelRevoke">取消</button><button id="confirmRevoke" class="danger">确认停用并删除</button>
+          </div>
+        </div>
+        <div id="externalFeedback" role="status"></div>
+      </section>
+    </fieldset>
+    <div id="discardPrompt" hidden>
+      有尚未保存的修改，确定放弃并关闭？
+      <div class="pair api-actions">
+        <button id="keepEditing">继续编辑</button><button id="discardSettings" class="danger">放弃修改</button>
       </div>
-      <small>文件导入先使用供应商现有代理验证，再绑定目标代理。同时只能进行一次 OAuth 授权。</small>
-      <button id="revokeAPI" class="danger" hidden>停用并删除配置</button>
-    </section>
+    </div>
   </template>
   <dialog id="modal" aria-labelledby="title">
     <h2 id="title"></h2>

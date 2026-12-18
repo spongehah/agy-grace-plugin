@@ -121,16 +121,22 @@ dialog { width:min(660px, 95vw); color:var(--text); background:var(--card); bord
 dialog::backdrop { background:#10222f66 }
 dialog .bar { padding:14px 0 0 }
 dialog #body { margin-top:14px; overflow-wrap:anywhere }
-dialog[open]:has(#onboardingFields) { display:flex; flex-direction:column }
-dialog:has(#onboardingFields) #body { overflow:auto; min-height:0; padding:4px }
-#onboardingFields { display:grid; gap:13px; margin-bottom:12px }
-#onboardingFields > *, #graceKey { min-width:0 }
-#apiSummary { padding:12px; background:var(--field); border-radius:8px }
-#apiAddress { display:block; margin:6px 0; color:var(--accent); user-select:all }
-#apiStatus { margin-left:auto }
+dialog[open]:has(#preferenceFields) { display:flex; flex-direction:column; width:min(700px,95vw) }
+dialog:has(#preferenceFields) #body { overflow:auto; min-height:0; padding:0 5px }
+#preferenceFields { margin:0; padding:0; border:0; min-width:0 }
+#preferenceFields section { padding:14px 0; border-top:1px solid var(--line) }
+#preferenceFields h3 { display:flex; gap:10px; margin:0 0 6px; align-items:center; font-size:15px; font-weight:650 }
+#preferenceFields input { min-width:0 }
+#preferenceFields [role=status]:not(:empty) { margin-top:8px; font-size:12px; color:var(--accent) }
+#preferenceFields [role=status].danger:not(:empty) { color:var(--bad) }
+#apiSummary { padding:10px 12px; margin:9px 0; background:var(--field); border-radius:8px }
+#apiAddress { color:var(--accent); user-select:all }
 #graceKey[type=text] { font:12px monospace; color:var(--accent); background:var(--mark) }
-#revokeAPI { justify-self:start }
-dialog:has(#revokeConfirm) #commit { background:var(--bad); border-color:var(--bad) }
+.web-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr)); gap:10px; margin:10px 0 }
+.web-fields label { min-width:0 }
+.api-actions { justify-content:flex-end; margin-top:12px; flex-wrap:wrap }
+#revokeAPI { margin-right:auto }
+#revokeConfirm,#discardPrompt { padding:12px; border:1px solid var(--line); border-radius:8px; background:var(--field) }
 #testPrompt { display:block; width:100%; margin:3px 0; resize:vertical; font:inherit; padding:8px 10px; color:inherit; background:var(--card); border:1px solid var(--line); border-radius:7px }
 #testResults article { padding:10px 0; border-bottom:1px solid var(--line) }
 #testResults article p { white-space:pre-wrap; margin:5px 0 0 }

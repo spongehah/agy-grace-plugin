@@ -295,7 +295,8 @@ export function createManager(store, gateway, directory) {
     return { provider: snap.provider.id, logins: selected(snap, ids) }
   })
   const enrollment = createEnrollment(snapshot, config, assignProxy)
-  return { state, lanes, costs, usage: stats, refresh, ...tests, enrollment, probe: createProbe(store), admin: ({ key }) => gateway.configure(key),
+  return { state, lanes, costs, usage: stats, refresh, ...tests, enrollment, probe: createProbe(store),
+    hasAdmin: () => gateway.hasAdmin(), admin: ({ key }) => gateway.configure(key),
     saveproxy: data => editProxies(data, false), deleteproxies: data => editProxies(data, true),
     preview: data => imports(data, false), import: data => imports(data, true),
     proxy: data => change(data, false), toggle: data => change(data, true) }

@@ -90,6 +90,7 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
     catch { throw problem("网关返回的内容无法识别", 502) }
   }
   return {
+    hasAdmin: async () => !!(await getKey()),
     async configure(candidate) {
       const key = typeof candidate === "string" ? candidate.trim() : ""
       if (!validKey(key)) throw problem("请粘贴完整密钥，不要包含空格或 Bearer 前缀")

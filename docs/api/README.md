@@ -8,6 +8,8 @@
 | --- | --- | --- |
 | [agy-cli 账号](agy/accounts.md) | `/v1/agy` | 查询账号和命名代理、通过 Google OAuth 或文件录入账号、为录入成功的账号指定代理 |
 
+接入文件导入前，请先看[请求字段与示例](agy/accounts.md#文件导入)、[重复导入规则](agy/accounts.md#去重与重复导入)和[结果判断](agy/accounts.md#判断导入结果)。重复提交可能改变已有账号的代理。调用方超时后请按[排队与重试](agy/accounts.md#排队与重试)核对结果，再决定是否重新提交。
+
 ## 启用与密钥管理
 
 1. 在 Linux Magpie Web 中打开 **agy grace plugin**。首次使用先完成初始化。使用账号接口前，请确认同一实例已安装并启用 agy-cli。

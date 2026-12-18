@@ -1,6 +1,6 @@
 import { problem } from "../../core/gateway.mjs"
 import { maskValues } from "../../core/diagnostic.mjs"
-import { importOne, listProxies } from "../proxies/service.mjs"
+import { deleteProxies, importOne, listProxies, planOne } from "../proxies/service.mjs"
 
 const userKey = user => user.trim().toLowerCase()
 const changed = () => problem("代理或账号已发生变化，请核对绑定", 409)
@@ -13,13 +13,26 @@ function proxyFor(snap, id) {
 
 // File verification uses the provider default, which can differ from the
 // requested proxy. Cover both choices and any credentials on group members.
-function proxyMask({ settings, provider }, choice) {
+function proxyMask({ settings, provider }, choice, proxy) {
   const refs = [choice, provider.proxy || settings.proxy]
   const saved = settings.proxies ?? []
   const selected = saved.filter(p => refs.includes("@" + p.id))
   const members = new Set(selected.flatMap(p => p.members ?? []))
   const secrets = [...selected, ...saved.filter(p => members.has(p.id))].flatMap(p => [p.user, p.pass])
+  if (choice?.includes("://")) secrets.unshift(choice)
+  for (const value of [proxy?.username, proxy?.password]) {
+    if (value) secrets.push(value, encodeURIComponent(value))
+  }
   return text => maskValues(text, secrets)
+}
+
+// Web accepts a per-login URL. Keep it private until the host confirms
+// OAuth; the public proxy_id must never contain this value.
+function loginURL(url, proxy) {
+  if (!proxy.username && !proxy.password) return url
+  const user = encodeURIComponent(proxy.username || "")
+  const pass = proxy.password ? ":" + encodeURIComponent(proxy.password) : ""
+  return url.replace("://", "://" + user + pass + "@")
 }
 
 // Expose only account identifiers and proxy references, never raw login records.
@@ -39,32 +52,33 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies) {
   }
 
   async function prepare(proxy, oauth = false) {
-    let snap = await snapshot()
+    const snap = await snapshot()
     if (snap.disabled) throw problem("Magpie 已关闭账号发现", 409)
-    let saved
-    if (typeof proxy !== "string") {
-      saved = await writeProxies(snap, data => importOne(data, snap.providers, proxy))
-      // Magpie's filememo can hold settings for one second across Web calls.
-      // Only OAuth resolves the newly created proxy during verification.
-      if (oauth && saved.added) await new Promise(resolve => setTimeout(resolve, 1050))
-      // Re-read after the guarded write. A concurrent edit must never redirect login.
-      snap = await snapshot()
-      if (snap.disabled || !snap.settings.proxies?.some(p => p.id === saved.id)) throw changed()
-    }
-    const id = saved?.id ?? proxy
-    const selected = proxyFor(snap, id)
-    if (saved && selected.fingerprint !== saved.fingerprint) throw changed()
+    const plan = typeof proxy === "string" ? null : planOne(snap.settings, snap.providers, proxy)
+    const id = plan ? plan.id : proxy
+    const selected = id === null ? { choice: oauth ? loginURL(plan.url, proxy) : null } : proxyFor(snap, id)
+    const pending = plan && plan.action !== "reuse" ? proxy : null
     // Keep only the information needed to detect an intervening edit.
     const before = new Map(snap.rows.map(row => [row.key, row.id]))
     const overrides = new Map(Object.entries(snap.provider.accountProxies ?? {}))
-    return { ...selected, provider: snap.provider.id, proxyId: id, before, overrides, maskProxy: proxyMask(snap, selected.choice) }
+    return { ...selected, provider: snap.provider.id, proxyId: id, before, overrides, pending,
+      replaceDefault: oauth && id === null && snap.provider.proxy !== selected.choice,
+      maskProxy: proxyMask(snap, selected.choice, proxy) }
   }
 
   async function check(context) {
     const snap = await snapshot()
-    if (snap.disabled || snap.provider.id !== context.provider ||
-        (context.proxyId !== "direct" && !snap.settings.proxies?.some(p => p.id === context.proxyId)) ||
-        proxyFor(snap, context.proxyId).fingerprint !== context.fingerprint) throw changed()
+    if (snap.disabled || snap.provider.id !== context.provider) throw changed()
+    if (context.pending) {
+      // A concurrent import must not turn an add into a rename or reuse.
+      let plan
+      try { plan = planOne(snap.settings, snap.providers, context.pending) }
+      catch { throw changed() }
+      if (plan.id !== context.proxyId) throw changed()
+    }
+    if (context.proxyId !== null && context.proxyId !== "direct" &&
+        (!snap.settings.proxies?.some(p => p.id === context.proxyId) ||
+         proxyFor(snap, context.proxyId).fingerprint !== context.fingerprint)) throw changed()
     return snap
   }
 
@@ -82,14 +96,54 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies) {
       chosen.push(row)
     }
     if (!chosen.length) return new Map()
-    // Even when the native login stored the provider default, make this
-    // account's choice independent of later changes to that default.
-    await assignProxy(snap, chosen, context.choice)
-    const verified = await check(context)
+    // Only create or rename after matching a successful login. Keep the
+    // original provider and login revisions pinned across the settings write.
+    let target = context
+    if (context.pending) {
+      const saved = await writeProxies(snap, data => importOne(data, snap.providers, context.pending))
+      target = { ...context, pending: null, proxyId: saved.id, choice: "@" + saved.id, fingerprint: saved.fingerprint }
+    }
+    let binding = snap
+    try {
+      if (context.pending) {
+        const after = await check(target)
+        binding = { ...snap, settings: after.settings, dependencies: { ...snap.dependencies, "settings.json": after.s.revision } }
+      }
+      await assignProxy(binding, chosen, target.choice, context.replaceDefault ? context.choice : undefined)
+    } catch (error) {
+      if (context.pending) await undoImport(target, snap.settings).catch(() => {})
+      throw error
+    }
+    Object.assign(context, target)
+    const verified = await check(target)
     const byKey = new Map(verified.rows.map(row => [row.key, row.id]))
     return new Map(chosen.map(({ key, id }) => [key, {
-      id, proxy_bound: byKey.get(key) === id && verified.provider.accountProxies?.[key] === context.choice,
+      id, proxy_bound: byKey.get(key) === id && verified.provider.accountProxies?.[key] === target.choice,
     }]))
+  }
+
+  // Never restore a whole file over concurrent changes. The normal delete
+  // guard also protects a new proxy if another account now references it.
+  async function undoImport(target, original) {
+    const latest = await config()
+    const id = target.proxyId
+    if (proxyFor(latest, id).fingerprint !== target.fingerprint) return
+    const previous = original.proxies?.find(p => p.id === id)
+    await writeProxies(latest, data => {
+      const current = data.proxies.find(p => p.id === id)
+      if (data.proxyNames?.[id] !== current.name) throw changed()
+      if (previous) {
+        if (data.proxies.some(p => p.id !== id && userKey(p.name) === userKey(previous.name))) throw changed()
+        current.name = previous.name
+      } else {
+        deleteProxies(data, latest.providers, [id])
+        if (!original.proxies && !data.proxies.length) delete data.proxies
+      }
+      // Restore just this alias, including the case where it never existed.
+      if (Object.hasOwn(original.proxyNames ?? {}, id)) data.proxyNames[id] = original.proxyNames[id]
+      else delete data.proxyNames[id]
+      if (!original.proxyNames && !Object.keys(data.proxyNames).length) delete data.proxyNames
+    })
   }
 
   return { proxies, accounts, prepare, check, bind }

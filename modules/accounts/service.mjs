@@ -190,15 +190,16 @@ export function createManager(store, gateway, directory) {
   }
 
   // Share the same guarded settings write for imports and manual changes.
-  function writeProxies({ s, p }, mutate) {
+  function writeProxies({ s, p, dependencies }, mutate) {
     return store.update("settings.json", s.revision, data => {
       const result = mutate(data)
-      if (result.count) {
+      if (result?.count) {
         if (data.proxyNames != null && !object(data.proxyNames)) throw stale()
-        data.proxyNames = { ...data.proxyNames, ...Object.fromEntries(data.proxies.map(x => [x.id, x.name])) }
+        const rows = result.id ? data.proxies.filter(p => p.id === result.id) : data.proxies
+        data.proxyNames = { ...data.proxyNames, ...Object.fromEntries(rows.map(x => [x.id, x.name])) }
       }
       return result
-    }, { "providers.json": p.revision })
+    }, { ...dependencies, "providers.json": p.revision })
   }
 
   async function editProxies(input, remove) {
@@ -247,7 +248,7 @@ export function createManager(store, gateway, directory) {
     return assignProxy(snap, chosen, choice)
   }
 
-  function assignProxy(snap, chosen, choice) {
+  function assignProxy(snap, chosen, choice, nativeDefault) {
     if (typeof choice !== "string" || choice.trim() !== choice) throw problem("代理设置无效")
     if (choice.startsWith("@")) {
       if (!snap.settings.proxies?.some(x => "@" + x.id === choice)) throw stale()
@@ -256,6 +257,12 @@ export function createManager(store, gateway, directory) {
       const provider = providerOf(data)
       const map = new Map(Object.entries(provider.accountProxies ?? {}))
       let count = 0
+      // Magpie can keep the first OAuth account's connection as its default.
+      // Replace only the exact connection saved by this login.
+      if (nativeDefault && provider.proxy === nativeDefault) {
+        provider.proxy = choice
+        count++
+      }
       for (const { key } of chosen) {
         if ((map.get(key) || "") === choice) continue
         if (choice) map.set(key, choice)

@@ -299,16 +299,22 @@ export function applyImport(settings, providers, payload, indices) {
   return applyPlan(settings, payload, indices, importPlan(settings, providers, payload))
 }
 
-// Account enrollment uses the same decisions and IDs as the import dialog.
-export function importOne(settings, providers, proxy) {
+// Preview a single connection without allocating an ID or writing settings.
+export function planOne(settings, providers, proxy) {
   const payload = { proxies: [proxy] }
   const plan = importPlan(settings, providers, payload)
   const row = plan.rows[0]
   if (row.action === 'error' || row.action === 'skip') throw problem(row.reason)
+  return { action: row.action, id: plan.matches.get(0) ?? null, url: row.url }
+}
+
+export function importOne(settings, providers, proxy) {
+  const payload = { proxies: [proxy] }
+  const plan = importPlan(settings, providers, payload)
   const { count } = applyPlan(settings, payload, [0], plan)
   const id = plan.matches.get(0)
   const saved = settings.proxies.find(p => p.id === id)
-  return { count, id, added: row.action === 'add', fingerprint: testKey(saved, new Map()) }
+  return { count, id, fingerprint: testKey(saved, new Map()) }
 }
 
 function applyPlan(settings, payload, indices, { rows, matches }) {

@@ -62,7 +62,7 @@ magpie plugin add "$PWD/local-plugins/agy-grace-plugin"
 
 默认仅本机可访问。若需跨服务器调用，可在此处设置网卡 IPv4 地址和独立的远程 API 端口。远程端口仅提供 `/v1/agy/` 下的接口，使用明文 HTTP。请限制访问来源，并使用 VPN 或 HTTPS 反向代理，详见[跨服务器访问](docs/api/README.md#跨服务器访问)。
 
-[agy-cli 账号接口](docs/api/agy/accounts.md)支持在发起 OAuth 或导入登录文件时选择已有代理，也可随请求创建或复用命名代理。文件首次校验仍使用供应商默认代理。
+[agy-cli 账号接口](docs/api/agy/accounts.md)支持选择已有代理或随请求提交代理信息。插件在确认有账号录入成功后才新增或更名代理。文件首次校验仍使用供应商默认代理。
 
 ## 使用
 

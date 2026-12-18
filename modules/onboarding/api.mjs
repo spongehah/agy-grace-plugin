@@ -79,7 +79,7 @@ export function createAccountAPI(enrollment, web, webKey) {
     if (!state || state.id !== flow.native || (state.agent && state.agent !== flow.ctx.provider)) {
       throw problem("登录状态与发起的会话不符", 502)
     }
-    const out = { session_id: flow.id, status: state.state, proxy_id: flow.proxyId }
+    const out = { session_id: flow.id, status: state.state, proxy_id: flow.ctx.proxyId }
     if (state.state === "waiting" || state.state === "installing") {
       if (state.url) {
         let url
@@ -94,6 +94,7 @@ export function createAccountAPI(enrollment, web, webKey) {
     if (state.state === "done") {
       const user = typeof state.user === "string" ? state.user.trim() : ""
       const bound = await bindings(flow.ctx, user ? [user] : [], true)
+      out.proxy_id = flow.ctx.proxyId
       const account = bound.get(user.toLowerCase())
       out.proxy_bound = account?.proxy_bound === true
       if (account) Object.assign(out, { user, account_id: account.id })
@@ -115,7 +116,7 @@ export function createAccountAPI(enrollment, web, webKey) {
     const ctx = await enrollment.prepare(proxyChoice(body), true)
     const state = await upstream(ctx, () => web.start(ctx.choice))
     if (!state?.id) throw problem(reason(ctx, state) || "未取得登录会话", 502)
-    flow = { id: randomUUID(), native: state.id, ctx, proxyId: ctx.proxyId, expires: Date.now() + flowLifetime }
+    flow = { id: randomUUID(), native: state.id, ctx, expires: Date.now() + flowLifetime }
     try { return await report(state) }
     catch (error) {
       await discard()

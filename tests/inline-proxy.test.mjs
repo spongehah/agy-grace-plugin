@@ -81,46 +81,202 @@ linux("unlabelled proxy credentials, login tokens and keys are not copied into i
   }
 })
 
-linux("OAuth saves the protocal alias as a named proxy before authorization and binds that ID", async t => {
-  const { post, load, calls, snapshot } = await fixture(t)
-  const { protocol, ...rest } = proxy
-  const start = await post("oauth/start", { proxy: { ...rest, protocal: protocol } })
-  const id = start.proxy_id
-  assert.match(id, /^px[0-9a-f]{10}$/)
-  const stored = { id, name: proxy.name, url: saved.url, user: proxy.username, pass: proxy.password }
-  assert.deepEqual(calls, [{ choice: "@" + id, stored: [stored] }])
+for (const first of [true, false]) {
+  linux("OAuth replaces the native inline " + (first ? "provider" : "account") + " proxy only after success", async t => {
+    const { post, load, calls, snapshot, save, web } = await fixture(t)
+    const { protocol, ...rest } = proxy
+    const choice = { ...rest, protocal: protocol, username: "private-user@org", password: "private-pass:/?#" }
+    const before = await snapshot()
+    const start = await post("oauth/start", { proxy: choice })
+    assert.equal(start.proxy_id, null)
+    assert.equal(calls.length, 1)
+    const raw = saved.url.replace("://", "://" + encodeURIComponent(choice.username) + ":" + encodeURIComponent(choice.password) + "@")
+    assert.ok(calls[0].choice === raw, "authorization needs the encoded inline proxy")
+    assert.deepEqual(calls[0].stored, [])
+    await post("oauth/start", { proxy: { ...proxy, name: "Unexpected rename" } }, 409)
+    assert.deepEqual(await snapshot(), before)
+
+    // Native sign-in saves its choice on the subscription for the first
+    // login and on the individual account for subsequent logins.
+    const callback = web.callback
+    web.callback = async () => {
+      await callback()
+      const data = await load("providers")
+      const [provider] = data.providers
+      provider.extra = 12
+      if (first) provider.proxy = calls[0].choice
+      else provider.accountProxies["new@example.com"] = calls[0].choice
+      await save("providers", data)
+    }
+    const done = await post("oauth/" + start.session_id + "/callback", { code: "private-code" })
+    const id = done.proxy_id
+    assert.match(id, /^px[0-9a-f]{10}$/)
+    assert.equal(done.proxy_bound, true)
+    const settings = await load("settings")
+    assert.deepEqual(settings.proxyNames, { legacy: "Old", [id]: proxy.name })
+    assert.deepEqual(settings.unrelated, [7])
+    assert.equal(settings.proxies.length, 1)
+    const [created] = settings.proxies
+    assert.equal(created.id, id)
+    assert.equal(created.url, saved.url)
+    assert.ok(created.user === choice.username && created.pass === choice.password)
+    const [provider] = (await load("providers")).providers
+    assert.equal(provider.extra, 12)
+    assert.ok(provider.proxy === (first ? "@" + id : "direct"))
+    assert.ok(provider.accountProxies["new@example.com"] === "@" + id)
+    assert.equal(provider.accountProxies["other@example.com"], "direct")
+  })
+}
+
+linux("OAuth uses the matching proxy ID immediately but defers renaming until success", async t => {
+  const { post, calls, load, snapshot } = await fixture(t, [saved])
   const before = await snapshot()
-  assert.deepEqual(before.settings.proxyNames, { legacy: "Old", [id]: proxy.name })
-  await post("oauth/start", { proxy: { ...proxy, name: "Unexpected rename" } }, 409)
+  const start = await post("oauth/start", { proxy: { ...proxy, name: "Japan" } })
+  assert.equal(start.proxy_id, saved.id)
+  assert.ok(calls[0].choice === "@jp")
   assert.deepEqual(await snapshot(), before)
   const done = await post("oauth/" + start.session_id + "/callback", { code: "private-code" })
-  assert.equal(done.proxy_id, id)
+  assert.equal(done.proxy_id, saved.id)
   assert.equal(done.proxy_bound, true)
-  const [provider] = (await load("providers")).providers
-  assert.equal(provider.accountProxies["new@example.com"], "@" + id)
-  assert.equal(provider.accountProxies["other@example.com"], "direct")
+  assert.deepEqual((await load("settings")).proxies, [{ ...saved, name: "Japan" }])
+  assert.deepEqual((await load("providers")).providers[0].accountProxies,
+    { "other@example.com": "@jp", "new@example.com": "@jp" })
 })
 
-linux("an endpoint changed under a newly saved ID blocks OAuth before Web starts", async t => {
-  const { post, load, calls, store, save } = await fixture(t, [saved])
-  const before = await load("providers")
-  const update = store.update.bind(store)
-  store.update = async (...args) => {
-    const result = await update(...args)
-    // Simulate another writer between the guarded save and the post-cache read.
-    const settings = await load("settings")
-    const added = settings.proxies.find(p => p.id === result.id)
-    assert.notEqual(added.id, saved.id)
-    added.url = "http://changed.example:8080"
-    await save("settings", settings)
-    return result
+linux("OAuth cancellation, failed authorization and start errors never add or rename a proxy", async t => {
+  for (const existing of [false, true]) {
+    const { post, web, snapshot } = await fixture(t, existing ? [saved] : [])
+    const choice = { proxy: { ...proxy, name: "Japan" } }
+    const before = await snapshot()
+    web.cancel = async () => {}
+    const canceled = await post("oauth/start", choice)
+    web.status = async () => ({ id: "private-native", state: "canceled" })
+    assert.equal((await post("oauth/" + canceled.session_id + "/cancel", {})).status, "canceled")
+    assert.deepEqual(await snapshot(), before)
+    const failed = await post("oauth/start", choice)
+    web.status = async () => ({ id: "private-native", state: "failed", error: "invalid_grant " + proxy.password })
+    assert.equal((await post("oauth/" + failed.session_id + "/callback", { code: "private-code" })).status, "failed")
+    assert.deepEqual(await snapshot(), before)
+    web.start = async () => { throw Object.assign(new Error("connection refused " + proxy.username), { status: 400 }) }
+    await post("oauth/start", choice, 400)
+    assert.deepEqual(await snapshot(), before)
   }
-  await post("oauth/start", { proxy: { ...proxy, name: "Osaka", host: "osaka.example" } }, 409)
-  assert.deepEqual(calls, [])
-  assert.deepEqual(await load("providers"), before)
-  const { proxies } = await load("settings")
-  assert.deepEqual(proxies[0], saved)
-  assert.equal(proxies[1].url, "http://changed.example:8080")
+})
+
+linux("an endpoint changed under the same ID blocks OAuth before Web receives the callback", async t => {
+  const { post, snapshot, save, web } = await fixture(t, [saved])
+  const start = await post("oauth/start", { proxy: { ...proxy, name: "Japan" } })
+  const { settings } = await snapshot()
+  settings.proxies[0].url = "http://changed.example:8080"
+  await save("settings", settings)
+  const edited = await snapshot()
+  let callbacks = 0
+  web.callback = async () => { callbacks++ }
+  await post("oauth/" + start.session_id + "/callback", { code: "private-code" }, 409)
+  assert.equal(callbacks, 0)
+  assert.deepEqual(await snapshot(), edited)
+})
+
+for (const [action, choice] of [
+  ["add", { ...proxy, name: "Osaka", host: "osaka.example" }],
+  ["rename", { ...proxy, name: "Japan" }],
+]) {
+  linux("a failed file import never stages a proxy " + action + " on disk, even during validation", async t => {
+    const { post, snapshot, web } = await fixture(t, [saved])
+    const before = await snapshot()
+    for (const status of [200, 400]) {
+      let during
+      web.importFiles = async () => {
+        during = await snapshot()
+        if (status === 400) throw Object.assign(new Error("invalid_grant"), { status })
+        return [{ status: "failed", user: login.user, error: "invalid_grant" }]
+      }
+      const result = await post("accounts/import", { proxy: choice, files: [file] }, status)
+      if (status === 200) {
+        assert.equal(result.proxy_id, action === "add" ? null : saved.id)
+        assert.equal(result.results[0].status, "failed")
+        assert.equal(result.results[0].proxy_bound, false)
+      }
+      assert.deepEqual(during, before)
+      assert.deepEqual(await snapshot(), before)
+    }
+  })
+}
+
+linux("a partial import persists the new proxy only after Web accepts an account", async t => {
+  const { post, web, load, snapshot } = await fixture(t, [saved])
+  const before = await snapshot()
+  const importFiles = web.importFiles
+  let during
+  web.importFiles = async (...args) => {
+    during = await snapshot()
+    const accepted = await importFiles(...args)
+    return [...accepted, { status: "failed", user: "other@example.com", error: "invalid_grant" }]
+  }
+  const choice = { ...proxy, name: "Osaka", host: "osaka.example" }
+  const other = { token: { refresh_token: "private-other" }, id_token_email: "other@example.com" }
+  const { results, proxy_id } = await post("accounts/import", { proxy: choice, files: [file, other] })
+  assert.deepEqual(during, before)
+  assert.deepEqual(results.map(row => [row.status, row.proxy_bound]), [["added", true], ["failed", false]])
+  const settings = await load("settings")
+  assert.equal(settings.proxies.length, 2)
+  assert.equal(settings.proxies[1].id, proxy_id)
+  assert.equal(settings.proxyNames[proxy_id], choice.name)
+  assert.deepEqual((await load("providers")).providers[0].accountProxies,
+    { "other@example.com": "@jp", "new@example.com": "@" + proxy_id })
+})
+
+linux("a concurrent edit during file validation wins over a pending proxy rename", async t => {
+  const { post, web, save, load, snapshot, calls } = await fixture(t, [saved])
+  const before = await snapshot()
+  const edited = { ...before.settings, proxies: [{ ...saved, name: "Concurrent" }],
+    proxyNames: { ...before.settings.proxyNames, jp: "Concurrent" } }
+  const importFiles = web.importFiles
+  web.importFiles = async (...args) => {
+    await save("settings", edited)
+    return importFiles(...args)
+  }
+  const { results } = await post("accounts/import", { proxy: { ...proxy, name: "Japan" }, files: [file] })
+  assert.equal(calls.length, 1)
+  assert.equal(results[0].status, "added")
+  assert.equal(results[0].proxy_bound, false)
+  assert.deepEqual(await load("logins"), [login])
+  assert.deepEqual(await load("settings"), edited)
+  assert.deepEqual(await load("providers"), before.providers)
+})
+
+linux("a failed account binding undoes only this import's proxy changes", async t => {
+  for (const existing of [false, true]) {
+    const { post, load, store } = await fixture(t, existing ? [saved] : [])
+    const before = await load("settings")
+    const update = store.update.bind(store)
+    store.update = async (name, ...args) => {
+      if (name === "providers.json") throw new Error("simulated write failure")
+      return update(name, ...args)
+    }
+    const { results } = await post("accounts/import", { proxy: { ...proxy, name: "Japan" }, files: [file] })
+    assert.equal(results[0].status, "added")
+    assert.equal(results[0].proxy_bound, false)
+    assert.deepEqual(await load("settings"), before)
+    assert.deepEqual(await load("logins"), [login])
+  }
+})
+
+linux("a binding conflict cannot roll back a proxy another account has adopted", async t => {
+  const { post, load, save, store } = await fixture(t)
+  const update = store.update.bind(store)
+  store.update = async (name, ...args) => {
+    if (name === "providers.json") {
+      const providers = await load("providers")
+      providers.providers[0].accountProxies["other@example.com"] = "@" + (await load("settings")).proxies[0].id
+      await save("providers", providers)
+    }
+    return update(name, ...args)
+  }
+  const { results } = await post("accounts/import", { proxy, files: [file] })
+  assert.equal(results[0].proxy_bound, false)
+  const [adopted] = (await load("settings")).proxies
+  assert.equal((await load("providers")).providers[0].accountProxies["other@example.com"], "@" + adopted.id)
 })
 
 linux("file import reuses and renames the same connection without replacing existing references", async t => {

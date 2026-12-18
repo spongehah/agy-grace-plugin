@@ -96,6 +96,19 @@ test("auth fails closed on bad credentials, redirects, missing cookies and malfo
   await assert.rejects(web.verify(), safe)
 })
 
+test("Web cooldown lookup selects the agy plugin and distinguishes empty from unavailable", async () => {
+  const provider = { id: "agy-cli-plugin", account: { builtin: "agy-cli" } }
+  const accountRests = { "a@x": [{ why: "quota", by: "resets", status: 429 }] }
+  const state = selected => Response.json({ providers: [
+    { id: "agy-cli", accountRests: { "b@x": [] }, private: "raw-secret" }, selected,
+  ] })
+  const { web, calls } = fixture(login(), state({ ...provider, accountRests }), state(provider), state(provider))
+  assert.deepEqual(await web.accountRests(provider.id), accountRests)
+  assert.deepEqual(await web.accountRests(provider.id), {})
+  assert.equal(await web.accountRests("agy-cli"), null)
+  assert.ok(calls.slice(1).every(call => call.url === root + "/api/providers" && call.method === "GET"))
+})
+
 test("only a rejected session is refreshed once and a new sign-in omits an unselected proxy", async () => {
   const { web, calls } = fixture(login(), reject(401), login(), Response.json(flow))
   assert.deepEqual(await web.start(), flow)

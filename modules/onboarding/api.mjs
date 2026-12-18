@@ -215,7 +215,7 @@ export function createAccountAPI(enrollment, web, webKey) {
   }
   async function handle(req, path) {
     if (req.method === "GET" && path === "/proxies") return { data: await enrollment.proxies() }
-    if (req.method === "GET" && path === "/accounts") return { data: await enrollment.accounts() }
+    if (req.method === "GET" && path === "/accounts") return { data: await enrollment.accounts(true, web) }
     if (req.method === "POST" && path === "/oauth/start") return start(await readBody(req))
     const match = /^\/oauth\/([a-zA-Z0-9_-]+)(?:\/(callback|cancel))?$/.exec(path)
     if (!match || req.method !== (match[2] ? "POST" : "GET")) throw notFound()

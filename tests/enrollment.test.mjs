@@ -34,8 +34,35 @@ async function fixture(t, providers = []) {
   await publish()
   const store = createStore(directory)
   const { enrollment } = createManager(store, gateway, directory)
-  return { enrollment, save, load, publish, store }
+  return { enrollment, save, load, publish, store, gateway }
 }
+
+linux("list prefers current gateway cooldowns and reads quota windows from the resolved provider", async t => {
+  const { enrollment, publish, save, gateway } = await fixture(t, [{ id: "agy-cli", chat: "https://custom.example" }])
+  await publish(account, other)
+  const until = new Date(Date.now() + 3600_000).toISOString()
+  await save("quotas", {
+    ["agy-cli/" + key]: { quota: { windows: [{ used: 100 }] } },
+    ["agy-cli-plugin/" + key]: {
+      quota: { windows: [{ used: 0, resetsAt: until }, { used: 31.1 }] },
+      spans: [{ model: "gemini" }],
+    },
+  })
+  const calls = []
+  gateway.live = async id => {
+    calls.push(id)
+    return { accountRests: { [key]: [{ why: "quota", rate: true, by: "retry-after", until, error: "private-text" }] } }
+  }
+  const web = { async accountRests() { calls.push("web") } }
+  const [row] = await enrollment.accounts(true, web)
+  assert.deepEqual(calls, ["agy-cli-plugin"])
+  assert.equal(row.cooldown_source, "live")
+  assert.deepEqual(row.cooldowns, [{ reason: "rate", by: "retry-after", until, model: null, status: null }])
+  assert.deepEqual(row.quota_windows[0].models, ["gemini"])
+  assert.deepEqual(row.quota_windows.map(w => [w.used, w.remaining, w.exhausted, w.resets_at]),
+    [[0, 100, false, until], [31.1, 68.9, false, null]])
+  redacted(row)
+})
 
 linux("bind only confirmed new users to the selected saved ID, preserving other providers", async t => {
   const custom = { id: "agy-cli", chat: "https://custom.example", key: "private-custom" }

@@ -95,6 +95,11 @@ export function createWebClient({ web_url, web_key, request = fetch }) {
       const state = await api("/api/providers")
       if (!Array.isArray(state?.providers)) throw unexpected()
     },
+    async accountRests(id) {
+      const state = await api("/api/providers", undefined, 3000)
+      const row = state?.providers?.find(p => p.id === id && p.account?.builtin === "agy-cli")
+      return row ? row.accountRests ?? {} : null
+    },
     async start(proxy) {
       const data = { provider: "agy-cli", method: 1, inputs: {} }
       if (proxy != null) data.proxy = proxy

@@ -384,6 +384,91 @@ const gatewayRow = (user, id, provider = "agy-cli") => ({
 const firstPin = gatewayRow(" new@EXAMPLE.COM ", "abcdef0123456789")
 const otherPin = gatewayRow(otherLogin.user, "0123456789abcdef")
 
+linux("GET accounts exposes measured pool windows and active live cooldowns without leaking them into imports", async t => {
+  const { publish, save, web, getAccounts, post } = await fixture(t, [saved], () => [firstPin, otherPin])
+  await publish([login, otherLogin])
+  const at = new Date(Date.now() - 60_000).toISOString()
+  const until = new Date(Date.now() + 3_600_000).toISOString()
+  const models = ["gemini-pro", "gemini-flash"]
+  await save("quotas", { "agy-cli/new@example.com": {
+    at, quota: { error: "private-error", windows: [
+      { name: "Gemini Pro", pool: "Gemini", used: 100, resetsAt: until },
+      { name: "5 hours", pool: "Gemini", used: 37.25, resetsAt: until },
+      { name: "7 days", pool: "Gemini", used: 100, resetsAt: until },
+      { name: "5 hours", pool: "Claude", used: 100, resetsAt: at },
+      { name: "7 days", pool: "Claude", used: 0, display: "Limits not available", text: true },
+    ] },
+    spans: [{ model: "gemini-pro" }, { aside: true, models, span: 18_000e9 },
+      { aside: true, models, span: 604_800e9 }, { aside: true }, { aside: true }],
+  } })
+  // A live result supersedes the whole file, including accounts with no live rest.
+  await save("rests", { "agy-cli@other@example.com": { why: "quota", by: "resets", until } })
+  const lookups = []
+  web.accountRests = async provider => {
+    lookups.push(provider)
+    return { "new@example.com": [
+      { why: "quota", by: "resets", model: "gemini-pro", until, status: 429, error: "private-error" },
+      { why: "verify", by: "cooldown", until, link: "https://private-verify.test" },
+      { why: "rate", by: "retry-after", until: at },
+      { why: "quota", by: "resets", until, notice: true },
+    ] }
+  }
+  const rows = await getAccounts()
+  const user = rows.find(r => r.id === login.id)
+  assert.equal(user.pin, firstPin.pin)
+  assert.equal(user.quota_updated_at, at)
+  assert.equal(user.quota_windows.length, 4)
+  assert.deepEqual(user.quota_windows.slice(0, 2), [
+    { pool: "Gemini", name: "5 hours", span_seconds: 18_000, models, used: 37.25, remaining: 62.75,
+      exhausted: false, resets_at: until, stale: false },
+    { pool: "Gemini", name: "7 days", span_seconds: 604_800, models, used: 100, remaining: 0,
+      exhausted: true, resets_at: until, stale: false },
+  ])
+  assert.deepEqual(user.quota_windows.slice(2).map(w => [w.stale, w.resets_at, w.used, w.remaining, w.exhausted]),
+    [[true, at, null, null, null], [false, null, null, null, null]])
+  assert.deepEqual(user.quota_windows[3].models, [])
+  assert.equal(user.quota_windows[3].span_seconds, null)
+  assert.equal(user.cooldown_source, "live")
+  assert.deepEqual(user.cooldowns, [
+    { reason: "quota", by: "resets", model: "gemini-pro", until, status: 429 },
+    { reason: "verify", by: "cooldown", model: null, until, status: null },
+  ])
+  const other = rows.find(r => r.id === otherLogin.id)
+  assert.equal(other.quota_updated_at, null)
+  assert.deepEqual(other.quota_windows, [])
+  assert.equal(other.cooldown_source, "live")
+  assert.deepEqual(other.cooldowns, [])
+  const { results } = await post("accounts/import", { proxy_id: "jp", files: [file] })
+  assert.deepEqual(results, [{ status: "exists", account_id: login.id, user: login.user, pin: firstPin.pin, proxy_bound: true }])
+  assert.deepEqual(lookups, ["agy-cli"])
+})
+
+linux("GET accounts distinguishes active disk cooldowns from notices and unreadable state", async t => {
+  const { publish, save, web, getAccounts, directory } = await fixture(t, [], () => [firstPin])
+  await publish()
+  const key = "agy-cli@new@example.com"
+  const until = new Date(Date.now() + 3_600_000).toISOString()
+  web.accountRests = async () => { throw new Error("private-web-error") }
+  assert.equal((await getAccounts())[0].cooldown_source, "unavailable")
+  await save("rests", {
+    [key]: { why: "restricted", by: "disabled", until, status: 403, said: "private-reason" },
+    [key + "/expired"]: { why: "quota", until: "2020-01-01T00:00:00Z" },
+    [key + ".other"]: { why: "quota", until },
+  })
+  await save("limit-notices", { [key + "/notice"]: { why: "quota", until } })
+  const [cached] = await getAccounts()
+  assert.equal(cached.cooldown_source, "file")
+  assert.deepEqual(cached.cooldowns, [{ reason: "restricted", by: "disabled", until, model: null, status: 403 }])
+  await writeFile(join(directory, "rests.json"), "{bad-json")
+  await writeFile(join(directory, "quotas.json"), "{bad-json")
+  const [unavailable] = await getAccounts()
+  assert.equal(unavailable.cooldown_source, "unavailable")
+  assert.deepEqual(unavailable.cooldowns, [])
+  assert.equal(unavailable.quota_updated_at, null)
+  assert.deepEqual(unavailable.quota_windows, [])
+  assert.equal(unavailable.pin, firstPin.pin)
+})
+
 linux("account pins use the gateway's provider and raw login, including disabled accounts", async t => {
   const provider = "agy-cli-plugin"
   const target = { ...gatewayRow(firstPin.user, firstPin.id, provider), on: false }

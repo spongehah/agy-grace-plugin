@@ -10,7 +10,7 @@ function iso(value) {
 }
 
 // quotas.json keeps routing metadata parallel to windows. Its durations are Go nanoseconds.
-function quotaWindows(entry, now) {
+function quotaWindows(entry, now, includeModels = false) {
   const rows = list(entry?.quota?.windows)
   const spans = list(entry?.spans)
   const pools = new Set()
@@ -29,12 +29,14 @@ function quotaWindows(entry, now) {
     const stale = Boolean(row.notReadSince || (row.resetsAt && !(Date.parse(resetsAt) > now)))
     const known = !stale && !row.text && row.display !== "Limits not available" &&
       Number.isFinite(row.used) && row.used >= 0 && row.used <= 100
+    const models = includeModels && list(meta?.models).map(text).filter(Boolean)
     windows.push({
       pool: text(row.pool), name: text(row.name), used: known ? row.used : null,
       span: Number.isFinite(meta?.span) && meta.span > 0 ? meta.span / 1e9 : null,
       resetsAt, stale,
       ...(!known && { display: stale ? "待更新" : "暂无读数" }),
       ...(model && { model }),
+      ...(includeModels && { models: !models.length && model ? [model] : models }),
     })
   }
   return windows
@@ -98,6 +100,30 @@ function savedRests(key, rests, notices, now) {
     }
   }
   return active
+}
+
+// Official readings and gateway cooldowns are independent. Never expose a
+// raw error, verification link, login key or historical notice to a caller.
+export function accountLimits(id, key, { quotas, live, rests }, now = Date.now()) {
+  const entry = quotas?.[id + "/" + key]
+  const quota_windows = quotaWindows(entry, now, true).map(w => ({
+    pool: w.pool, name: w.name, span_seconds: w.span, models: w.models,
+    used: w.used, remaining: w.used === null ? null : Number((100 - w.used).toFixed(6)),
+    exhausted: w.used === null ? null : w.used === 100, resets_at: w.resetsAt, stale: w.stale,
+  }))
+  const rows = live ? list(live[key]) : savedRests(id + "@" + key, rests, null, now)
+  const cooldowns = []
+  for (const row of rows) {
+    const until = iso(row?.until)
+    if (!until || Date.parse(until) <= now || row.notice) continue
+    cooldowns.push({
+      reason: row.rate ? "rate" : text(row.why) || "other",
+      by: text(row.by) || null, model: text(row.model) || null, until,
+      status: Number.isInteger(row.status) && row.status >= 100 && row.status <= 599 ? row.status : null,
+    })
+  }
+  return { quota_updated_at: iso(entry?.at), quota_windows, cooldowns,
+    cooldown_source: live ? "live" : rests ? "file" : "unavailable" }
 }
 
 export function accountStatus({ id, user, login, provider, rests, notices, quotas, misses, live, now = Date.now() }) {

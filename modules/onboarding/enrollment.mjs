@@ -1,6 +1,7 @@
 import { problem } from "../../core/gateway.mjs"
 import { maskValues } from "../../core/diagnostic.mjs"
 import { gatewayLogins } from "../accounts/pins.mjs"
+import { accountLimits } from "../accounts/status.mjs"
 import { deleteProxies, importOne, listProxies, planOne } from "../proxies/service.mjs"
 
 const userKey = user => user.trim().toLowerCase()
@@ -37,7 +38,7 @@ function loginURL(url, proxy) {
 }
 
 // Expose only account identifiers and proxy references, never raw login records.
-export function createEnrollment(snapshot, config, assignProxy, writeProxies, gateway) {
+export function createEnrollment(snapshot, config, assignProxy, writeProxies, gateway, store) {
   async function proxies() {
     const { settings, providers } = await config()
     return listProxies(settings, providers).map(({ id, name }) => ({ id, name }))
@@ -53,14 +54,41 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     return items.map(item => ({ ...item, pin: logins?.get(userKey(item.user ?? ""))?.pin ?? null }))
   }
 
-  async function accounts(includePins = true) {
+  async function saved(name) {
+    const file = await store.read(name, null).catch(() => null)
+    const data = file?.value
+    return data && typeof data === "object" && !Array.isArray(data) ? data : null
+  }
+
+  async function cooldowns(id, web) {
+    // Normal quota rests are kept in memory. A successful empty live view
+    // takes precedence over any old entries still present on disk.
+    let live
+    try {
+      const provider = await gateway.live(id)
+      if (provider) live = provider.accountRests ?? {}
+    } catch { /* The Admin key is optional. */ }
+    if (!live && web?.accountRests) live = await web.accountRests(id).catch(() => null)
+    if (live && typeof live === "object" && !Array.isArray(live)) return { live }
+    return { rests: await saved("rests.json") }
+  }
+
+  async function accounts(includeDetails = true, web) {
     const { rows, provider, settings } = await snapshot()
     const items = rows.map(({ id, user, key, on, plan }) => {
       const choice = provider.accountProxies?.[key] || provider.proxy || settings.proxy || ""
       return { id, user, name: provider.accountNames?.[key] || user, on, plan: plan || "",
         proxy_id: choice.startsWith("@") ? choice.slice(1) : choice === "direct" ? "direct" : null }
     })
-    return includePins ? withPins(provider.id, items) : items
+    // The binding fallback needs only local identity. Read the optional
+    // snapshots once per public list, never once per account.
+    if (!includeDetails || !items.length) return items
+    const [pinned, quotas, active] = await Promise.all([
+      withPins(provider.id, items), saved("quotas.json"), cooldowns(provider.id, web),
+    ])
+    const limits = { quotas, ...active }
+    const now = Date.now()
+    return pinned.map(item => ({ ...item, ...accountLimits(provider.id, userKey(item.user), limits, now) }))
   }
 
   async function prepare(proxy, oauth = false) {

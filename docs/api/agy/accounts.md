@@ -7,7 +7,7 @@
 | 方法和路径 | 用途 |
 | --- | --- |
 | `GET /proxies` | 查询可用的命名代理 |
-| `GET /accounts` | 查询本机 agy-cli 登录账号 |
+| `GET /accounts` | 查询本机 agy-cli 登录账号、[官方额度与网关冷却](#官方额度与网关冷却) |
 | `POST /oauth/start` | 发起 Google 登录 |
 | `GET /oauth/{session_id}` | 查询授权链接及登录结果 |
 | `POST /oauth/{session_id}/callback` | 提交授权码或完整回调地址 |
@@ -32,12 +32,55 @@
 {"data":[{"id":"px123","name":"东京"}]}
 ```
 
-调用 `GET /accounts` 查询账号。示例中的 `user` 是原登录名，`name` 是显示名称，`on` 表示账号开关。
+调用 `GET /accounts` 查询账号。示例中的 `user` 是原登录名，`name` 是显示名称，`on` 表示账号开关。假设查询时间为 `2026-12-18T10:00:00Z`。
 
 ```json
 {
   "data": [
-    {"id":"abc123","user":"user@example.com","name":"工作账号","plan":"Google AI Pro","on":true,"proxy_id":"px123","pin":"agy-cli/0123456789abcdef"}
+    {
+      "id": "abc123",
+      "user": "user@example.com",
+      "name": "工作账号",
+      "plan": "Google AI Pro",
+      "on": true,
+      "proxy_id": "px123",
+      "pin": "agy-cli/0123456789abcdef",
+      "quota_updated_at": "2026-12-18T09:55:00.000Z",
+      "quota_windows": [
+        {
+          "pool": "Gemini",
+          "name": "5 hours",
+          "span_seconds": 18000,
+          "models": ["gemini-3.8-flash", "gemini-4-argon"],
+          "used": 62.5,
+          "remaining": 37.5,
+          "exhausted": false,
+          "resets_at": "2026-12-18T12:00:00.000Z",
+          "stale": false
+        },
+        {
+          "pool": "Claude & GPT",
+          "name": "7 days",
+          "span_seconds": 604800,
+          "models": ["claude-opus-5-5", "gpt-oss-120b"],
+          "used": 100,
+          "remaining": 0,
+          "exhausted": true,
+          "resets_at": "2026-12-21T09:00:00.000Z",
+          "stale": false
+        }
+      ],
+      "cooldown_source": "live",
+      "cooldowns": [
+        {
+          "reason": "rate",
+          "by": "retry-after",
+          "model": "gemini-3.8-flash",
+          "until": "2026-12-18T10:02:00.000Z",
+          "status": 429
+        }
+      ]
+    }
   ]
 }
 ```
@@ -45,6 +88,33 @@
 用 `id` 对应录入结果中的 `account_id`。也可用 `user` 核对原登录名，显示名称 `name` 可被修改。`plan` 未知时可为空字符串。查询结果来自当前实例的本地登录记录，不验证令牌是否有效。
 
 `proxy_id` 按账号、供应商、全局的优先级取值。命名代理返回 ID，显式直连返回 `direct`，环境代理、系统默认或未命名的地址可能返回 `null`。查询结果无法区分同一代理是账号单独绑定还是继承而来。模型级代理仍可覆盖账号默认选择。
+
+### 官方额度与网关冷却
+
+只有账号列表返回这些字段。时间均为 ISO 8601 格式的 UTC 时间。**查询不会主动刷新官方额度。** 即使对话成功且网关已记录 Token 用量，官方额度仍可能停留在上次读数。需要新读数时，可在插件账号列表中点击「刷新」。
+
+`quota_updated_at` 是本机最近一次成功读取该账号官方额度的时间，未知时为 `null`。额度快照缺失或不可读时，`quota_windows` 为 `[]`。每个窗口的字段如下。
+
+| 字段 | 含义 |
+| --- | --- |
+| `pool`、`name`、`span_seconds` | 额度池、窗口名称和时长（秒）。时长未知时为 `null`。 |
+| `models` | 宿主列出的适用模型 ID。空数组表示没有可用的模型清单，不能据此判断覆盖范围。 |
+| `used`、`remaining`、`exhausted` | 已用和剩余均为 0 到 100 的百分数。已用达到 100 时 `exhausted` 为 `true`。读数未知或已过期时，三个字段均为 `null`。 |
+| `resets_at`、`stale` | 重置时间和读数是否过期。只要重置时间有效，即使额度尚未耗尽或时间已过也会返回，未知时为 `null`。过期窗口需等待读取，不能按满额处理。 |
+
+`cooldowns` 只含仍有效的网关冷却，不含历史通知。`model` 为 `null` 表示整个账号受限，否则只影响指定模型。`reason` 表示原因，`by` 表示网关确定冷却时长的依据，`until` 是冷却结束时间，`status` 是上游 HTTP 状态码（整数），未知时为 `null`。
+
+**请分开判断 `resets_at` 和 `until`。** 前者是官方窗口的重置时间，后者是网关的冷却截止时间。常见的 `reason` 有 `quota`（额度耗尽）、`rate`（限流）、`verify`（待验证）和 `restricted`（受限）。单独一个 HTTP 429 不能说明整个账号额度耗尽。
+
+对额度耗尽，`by=resets` 表示网关识别到了上游的重置时间，`window` 表示参考了适用窗口，`retry-after` 表示参考了重试提示，`quota` 表示采用供应商配置或默认冷却（默认 15 分钟）。本机冷却上限也可能缩短实际等待时间。正常推理的 Token 统计不包含官方窗口的用量百分比。
+
+| `cooldown_source` | 冷却数据来源 |
+| --- | --- |
+| `live` | 实时读取。优先使用已配置的本机网关管理接口，也可通过配置的 Magpie Web 查询供应商状态。 |
+| `file` | 回退到本机冷却快照。宿主只保存部分冷却，空列表不能排除其他限制。 |
+| `unavailable` | 无法获取实时状态，且快照缺失或不可读。此时 `cooldowns` 为空，实际冷却状态未知。 |
+
+按模型筛选时，先检查 `on`，再排除账号级冷却和目标模型的冷却，最后检查目标模型适用的各个额度窗口。任一适用窗口耗尽都可能限制请求，多个窗口的百分比不能相加。上例中 Gemini 池仍有 37.5% 额度，但 `gemini-3.8-flash` 暂时被限流。另一个池的周额度耗尽不影响 Gemini。
 
 ### 指定网关请求使用的账号
 

@@ -133,9 +133,25 @@
       <section>
         <h3>对外 API<span id="apiStatus" class="tag"></span></h3>
         <div id="apiSummary">
-          服务端调用地址 <code id="apiAddress"></code>
-          <small>仅供服务器用 <code>Authorization: Bearer &lt;Grace API Key&gt;</code> 调用。回环地址指 Magpie 所在主机或容器，远程访问请使用受控的 HTTPS 反向代理。</small>
+          本机调用地址 <code id="apiAddress"></code>
+          <div id="remoteExample" hidden>远程调用示例 <code id="remoteAddress"></code></div>
+          <small>仅供服务端调用，使用 <code>Authorization: Bearer &lt;Grace API Key&gt;</code>。本机指 Magpie 所在主机或容器。</small>
+          <small id="listenError" class="danger" role="alert" hidden></small>
         </div>
+        <div class="web-fields">
+          <label>API 监听地址
+            <input id="listenHost" list="listenHosts" placeholder="127.0.0.1" autocomplete="off" spellcheck="false">
+            <datalist id="listenHosts">
+              <option value="127.0.0.1">仅本机</option><option value="0.0.0.0">所有 IPv4 网卡</option>
+            </datalist>
+            <small>127.0.0.1 仅本机。可填服务器网卡 IPv4 或 0.0.0.0 监听所有网卡。</small>
+          </label>
+          <label>远程 API 端口
+            <input id="listenPort" type="number" min="1024" max="65535" inputmode="numeric">
+            <small>仅本机时共用插件服务端口。远程监听需使用不同的端口（1024–65535）。</small>
+          </label>
+        </div>
+        <small id="listenWarning" class="danger" hidden>远程端口使用明文 HTTP。请通过防火墙限制来源，并使用 HTTPS 反向代理或 VPN，避免直接暴露在公网。</small>
         <div class="web-fields">
           <label>Magpie Web 地址
             <input id="webURL" type="url" placeholder="http://127.0.0.1:3430" autocomplete="off" spellcheck="false">

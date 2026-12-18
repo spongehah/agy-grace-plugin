@@ -14,9 +14,12 @@ function openPreferences(config) {
   dialog("插件设置", $("preferences").innerHTML, "", null)
   const fields = $("preferenceFields"), port = $("servicePort")
   const admin = $("candidate"), url = $("webURL"), web = $("webKey"), key = $("graceKey")
+  const host = $("listenHost"), listener = $("listenPort")
+  const local = "127.0.0.1"
   const portChanged = () => Number(port.value) !== config.port
   const urlChanged = () => url.value.trim() !== config.web_url
-  const externalChanged = () => urlChanged() || web.value || key.value
+  const externalChanged = () => urlChanged() || web.value || key.value ||
+    host.value.trim() !== config.listen_host || listener.valueAsNumber !== config.listen_port
 
   function feedback(section, text, error = false) {
     const line = $(section+"Feedback")
@@ -35,22 +38,57 @@ function openPreferences(config) {
   function updateWebHint() {
     web.placeholder = !config.enabled ? "填写 Web Key" : urlChanged() ? "地址已变更，请重新输入" : "已保存，留空保留"
   }
+  function listenerDraft() {
+    const address = host.value.trim(), value = listener.valueAsNumber
+    const parts = address.split(".")
+    if (parts.length !== 4 || !parts.every(p => /^(0|[1-9]\d{0,2})$/.test(p) && +p <= 255) ||
+        (parts[0] === "127" && address !== local) || (parts[0] === "0" && address !== "0.0.0.0") || +parts[0] >= 224) {
+      throw new Error("请填写 127.0.0.1、0.0.0.0 或服务器网卡的 IPv4 地址")
+    }
+    if (address !== local && (!Number.isInteger(value) || value < 1024 || value > 65535 || value === config.port)) {
+      throw new Error("远程 API 端口需为 1024–65535 的整数，且不能与插件服务端口相同")
+    }
+    return {listen_host:address,listen_port:address === local ? config.listen_port : value}
+  }
+  function updateListener() {
+    const onlyLocal = host.value.trim() === local
+    listener.disabled = onlyLocal
+    if (onlyLocal) listener.value = config.listen_port
+    $("listenWarning").hidden = onlyLocal
+    $("remoteExample").hidden = true
+    if (onlyLocal) return
+    // Never suggest 0.0.0.0 as a client destination, even for a wildcard listener.
+    try {
+      const {listen_host,listen_port} = listenerDraft()
+      const target = listen_host === "0.0.0.0" ? "<服务器 IP>" : listen_host
+      $("remoteAddress").textContent = "http://"+target+":"+listen_port+"/v1"
+      $("remoteExample").hidden = false
+    } catch { /* Keep incomplete addresses out of the preview while typing. */ }
+  }
   function showConfig(next, section) {
     // A fresh status read must not replace unfinished edits in other sections.
     if (!section || !portChanged()) port.value = next.port
-    if (!section || section === "external" || !externalChanged()) url.value = next.web_url
+    if (!section || section === "external" || !externalChanged()) {
+      url.value = next.web_url
+      host.value = next.listen_host
+      listener.value = next.listen_port
+    }
     config = next
     status("adminStatus",config.admin_configured,config.admin_configured ? "已配置" : "未配置")
     status("apiStatus",config.enabled,config.enabled ? "已启用" : "未启用")
     admin.placeholder = config.admin_configured ? "填写新的 Admin Key 以替换" : "填写 Admin Key，不含 Bearer 前缀"
     key.placeholder = config.enabled ? "留空保留当前密钥" : "填写或生成 32–128 位独立密钥"
     $("apiAddress").textContent = config.endpoint
+    $("listenError").hidden = !config.listen_error
+    $("listenError").textContent = config.listen_error ? "远程监听异常 · "+config.listen_error : ""
     $("saveExternal").textContent = config.enabled ? "验证并保存对外 API" : "验证并启用对外 API"
     $("revokeAPI").hidden = !config.enabled
     updateWebHint()
+    updateListener()
   }
   showConfig(config)
   url.oninput = updateWebHint
+  host.oninput = listener.oninput = updateListener
   $("generateGraceKey").onclick = () => {
     // Only the newly generated value is selectable for copying in the sandbox.
     key.value = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2,"0")).join("")
@@ -71,7 +109,8 @@ function openPreferences(config) {
     }
     try {
       showConfig(await api("settings"),section)
-      feedback(section,message)
+      if (section === "external" && config.listen_error) feedback(section,"远程监听异常 · "+config.listen_error,true)
+      else feedback(section,message)
     } catch {
       feedback(section,message+"。状态读取失败，请稍后重新打开插件设置。",true)
     }
@@ -91,6 +130,7 @@ function openPreferences(config) {
     const value = port.valueAsNumber
     if (!Number.isInteger(value) || value<1024 || value>65535) throw new Error("请输入 1024–65535 之间的整数端口")
     if (admin.value || externalChanged()) throw new Error("切换端口会重载页面。请先保存其他区域的修改，或清空未保存的输入。")
+    if (config.enabled && config.listen_host !== local && value === config.listen_port) throw new Error("服务端口不能与远程 API 端口相同")
     await changeServicePort(config.port,value)
     feedback("port","端口已保存，等待页面重载…")
   })
@@ -101,6 +141,7 @@ function openPreferences(config) {
     await save("admin",{key:value},"管理密钥已验证并保存")
   })
   action("saveExternal","external",async () => {
+    const listen = listenerDraft()
     const base = url.value.trim(), webKey = web.value.trim(), apiKey = key.value.trim()
     const match = /^https?:\/\/(?:127\.0\.0\.1|localhost):(\d{1,5})(?:\/[^?#\\\s]*)?$/i.exec(base)
     if (!match || +match[1]<1 || +match[1]>65535) throw new Error("请使用 127.0.0.1 或 localhost 的 HTTP 或 HTTPS 地址，并指定端口")
@@ -109,7 +150,7 @@ function openPreferences(config) {
       throw new Error("Grace API Key 需为 32–128 位，只能包含字母、数字、短横线或下划线")
     }
     if (apiKey && [webKey,session,admin.value.trim()].includes(apiKey)) throw new Error("请为对外 API 生成独立密钥")
-    await save("external",{enabled:true,web_url:base,web_key:webKey,api_key:apiKey},"对外 API 已验证并保存")
+    await save("external",{enabled:true,web_url:base,web_key:webKey,api_key:apiKey,...listen},"对外 API 已验证并保存")
   })
   function confirmRevoke(visible) {
     $("revokeConfirm").hidden = !visible

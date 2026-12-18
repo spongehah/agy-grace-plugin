@@ -296,7 +296,22 @@ export function previewImport(settings, providers, payload) {
 }
 
 export function applyImport(settings, providers, payload, indices) {
-  const { rows, matches } = importPlan(settings, providers, payload)
+  return applyPlan(settings, payload, indices, importPlan(settings, providers, payload))
+}
+
+// Account enrollment uses the same decisions and IDs as the import dialog.
+export function importOne(settings, providers, proxy) {
+  const payload = { proxies: [proxy] }
+  const plan = importPlan(settings, providers, payload)
+  const row = plan.rows[0]
+  if (row.action === 'error' || row.action === 'skip') throw problem(row.reason)
+  const { count } = applyPlan(settings, payload, [0], plan)
+  const id = plan.matches.get(0)
+  const saved = settings.proxies.find(p => p.id === id)
+  return { count, id, added: row.action === 'add', fingerprint: testKey(saved, new Map()) }
+}
+
+function applyPlan(settings, payload, indices, { rows, matches }) {
   if (!Array.isArray(indices) || !indices.length || new Set(indices).size !== indices.length ||
       indices.some(i => !Number.isInteger(i) || !['add', 'rename', 'reuse'].includes(rows[i]?.action))) {
     throw new Error('选中的代理无效，请重新预览')
@@ -310,6 +325,7 @@ export function applyImport(settings, providers, payload, indices) {
     if (action === 'rename') renamed.set(matches.get(index), name)
     if (action === 'add') {
       const id = newID(ids)
+      matches.set(index, id)
       const { username, password } = payload.proxies[index]
       const proxy = { id, name, url }
       if (username) proxy.user = username

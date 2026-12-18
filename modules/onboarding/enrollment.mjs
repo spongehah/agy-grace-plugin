@@ -1,5 +1,5 @@
 import { problem } from "../../core/gateway.mjs"
-import { listProxies } from "../proxies/service.mjs"
+import { importOne, listProxies } from "../proxies/service.mjs"
 
 const userKey = user => user.trim().toLowerCase()
 const changed = () => problem("代理或账号已发生变化，请核对绑定", 409)
@@ -11,7 +11,7 @@ function proxyFor(snap, id) {
 }
 
 // Expose only account identifiers and proxy references, never raw login records.
-export function createEnrollment(snapshot, config, assignProxy) {
+export function createEnrollment(snapshot, config, assignProxy, writeProxies) {
   async function proxies() {
     const { settings, providers } = await config()
     return listProxies(settings, providers).map(({ id, name }) => ({ id, name }))
@@ -26,10 +26,22 @@ export function createEnrollment(snapshot, config, assignProxy) {
     })
   }
 
-  async function prepare(id) {
-    const snap = await snapshot()
+  async function prepare(proxy, oauth = false) {
+    let snap = await snapshot()
     if (snap.disabled) throw problem("Magpie 已关闭账号发现", 409)
+    let saved
+    if (typeof proxy !== "string") {
+      saved = await writeProxies(snap, data => importOne(data, snap.providers, proxy))
+      // Magpie's filememo can hold settings for one second across Web calls.
+      // Only OAuth resolves the newly created proxy during verification.
+      if (oauth && saved.added) await new Promise(resolve => setTimeout(resolve, 1050))
+      // Re-read after the guarded write. A concurrent edit must never redirect login.
+      snap = await snapshot()
+      if (snap.disabled || !snap.settings.proxies?.some(p => p.id === saved.id)) throw changed()
+    }
+    const id = saved?.id ?? proxy
     const selected = proxyFor(snap, id)
+    if (saved && selected.fingerprint !== saved.fingerprint) throw changed()
     // Keep only the information needed to detect an intervening edit.
     const before = new Map(snap.rows.map(row => [row.key, row.id]))
     const overrides = new Map(Object.entries(snap.provider.accountProxies ?? {}))

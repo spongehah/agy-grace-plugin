@@ -14,8 +14,17 @@ async function readBody(req) {
   return value
 }
 
-function proxyId(body) {
-  if (typeof body.proxy_id !== "string" || !body.proxy_id.trim()) throw problem("需要指定 proxy_id")
+function proxyChoice(body) {
+  if (Object.hasOwn(body, "proxy")) {
+    if (Object.hasOwn(body, "proxy_id")) throw problem("proxy 和 proxy_id 只能指定一个")
+    const proxy = body.proxy
+    if (!proxy || typeof proxy !== "object" || Array.isArray(proxy)) throw problem("proxy 必须是代理对象")
+    if (proxy.protocal !== undefined && proxy.protocol !== undefined && proxy.protocal !== proxy.protocol) {
+      throw problem("protocol 和 protocal 不一致")
+    }
+    return { ...proxy, protocol: proxy.protocol ?? proxy.protocal }
+  }
+  if (typeof body.proxy_id !== "string" || !body.proxy_id.trim()) throw problem("请指定 proxy_id 或 proxy")
   return body.proxy_id.trim()
 }
 
@@ -83,11 +92,10 @@ export function createAccountAPI(enrollment, web) {
 
   async function start(body) {
     if (active()) throw problem("已有 agy-cli 登录等待完成，请先完成或取消", 409)
-    const id = proxyId(body)
-    const ctx = await enrollment.prepare(id)
+    const ctx = await enrollment.prepare(proxyChoice(body), true)
     const state = await web.start(ctx.choice)
     if (!state?.id) throw problem("未取得登录会话", 502)
-    flow = { id: randomUUID(), native: state.id, ctx, proxyId: id, expires: Date.now() + flowLifetime }
+    flow = { id: randomUUID(), native: state.id, ctx, proxyId: ctx.proxyId, expires: Date.now() + flowLifetime }
     try { return await report(state) }
     catch (error) {
       await discard()
@@ -123,9 +131,9 @@ export function createAccountAPI(enrollment, web) {
 
   async function importAccounts(body) {
     if (active()) throw problem("请先完成或取消正在进行的授权", 409)
-    const id = proxyId(body)
+    const proxy = proxyChoice(body)
     const files = importTexts(body.files)
-    const ctx = await enrollment.prepare(id)
+    const ctx = await enrollment.prepare(proxy)
     // The native import endpoint rejects proxy overrides for plugin accounts.
     const rows = await web.importFiles(ctx.provider, files)
     const imported = rows.map(row => {
@@ -140,7 +148,7 @@ export function createAccountAPI(enrollment, web) {
       if (!account?.proxy_bound) return { status, proxy_bound: false, error: "已导入，未能确认代理绑定，请核对" }
       return { status, user, account_id: account.id, proxy_bound: true }
     })
-    return { proxy_id: id, verification_proxy: "provider_default", results }
+    return { proxy_id: ctx.proxyId, verification_proxy: "provider_default", results }
   }
   async function handle(req, path) {
     if (req.method === "GET" && path === "/proxies") return { data: await enrollment.proxies() }

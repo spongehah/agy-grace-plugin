@@ -1,0 +1,148 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { networkInterfaces, tmpdir } from "node:os"
+import { join } from "node:path"
+import { createExternalAPI } from "../core/external-api.mjs"
+
+// A wildcard bind is safe only inside the isolated Docker --network none suite.
+const isolated = process.platform === "linux" && globalThis.Bun &&
+  existsSync("/.dockerenv") && Object.values(networkInterfaces()).flat().every(address => address.internal)
+const remote = isolated ? test : test.skip
+const sessionKey = "d".repeat(64)
+const config = {
+  enabled: true, web_url: "http://127.0.0.1:3430",
+  web_key: "W".repeat(32), api_key: "A_".repeat(20),
+}
+const auth = { authorization: "Bearer " + config.api_key }
+const accounts = "/v1/agy/accounts"
+const user = { id: "one", user: "a@example.test" }
+
+function occupy(port = 0) {
+  return Bun.serve({ hostname: "127.0.0.1", port, fetch: () => new Response("occupied") })
+}
+
+function get(port, path = accounts, headers = auth) {
+  return fetch("http://127.0.0.1:" + port + path, {
+    headers, proxy: null, redirect: "error", keepalive: false, signal: AbortSignal.timeout(1500),
+  })
+}
+
+const fixture = run => async () => {
+  const directory = await mkdtemp(join(tmpdir(), "grace-remote-"))
+  const state = { current: true, reads: 0 }
+  const enrollment = { async accounts() { state.reads++; return [user] } }
+  const make = () => createExternalAPI(enrollment, {
+    directory, port: 3487, sessionKey, isCurrent: async () => state.current,
+    webFactory: () => ({ async verify() {} }),
+  })
+  const api = make()
+  const reserved = occupy()
+  const port = reserved.port
+  await reserved.stop(true)
+  try {
+    await run({ api, make, directory, state, port, options: { ...config, listen_host: "0.0.0.0", listen_port: port } })
+  } finally {
+    try { await api.configure({ enabled: false }) }
+    finally { await rm(directory, { force: true, recursive: true }) }
+  }
+}
+
+remote("remote API is opt-in and never serves private files, pairing routes or browser calls", fixture(async ({ api, options, port, state }) => {
+  const initial = await api.configure()
+  assert.equal(initial.listen_host, "127.0.0.1")
+  assert.equal(initial.listen_port, 3488)
+  await api.configure({ ...config, listen_host: "127.0.0.1", listen_port: port })
+  await assert.rejects(get(port))
+  await api.configure(options)
+  const settings = await api.configure()
+  assert.equal(settings.listen_host, "0.0.0.0")
+  assert.equal(settings.listen_port, port)
+  assert.doesNotMatch(JSON.stringify(settings), /W{32}|(?:A_){20}|d{64}/)
+  for (const path of ["/", "/app.js", "/api/state", "/api/settings", "/api/capabilities"]) {
+    const res = await get(port, path, { ...auth, host: "127.0.0.1:3487", "x-grace-session": sessionKey })
+    assert.equal(res.status, 404)
+    assert.equal(res.headers.get("x-grace-service"), null)
+    assert.equal(res.headers.get("access-control-allow-origin"), null)
+  }
+  for (const key of ["", sessionKey, config.web_key]) {
+    assert.equal((await get(port, accounts, key ? { authorization: "Bearer " + key } : {})).status, 401)
+  }
+  assert.equal((await get(port, accounts, { ...auth, origin: "null" })).status, 403)
+  assert.equal(state.reads, 0)
+  assert.deepEqual(await (await get(port)).json(), { data: [user] })
+  await api.configure({ enabled: false })
+  await assert.rejects(get(port))
+}))
+
+remote("invalid addresses and busy ports do not replace a working listener or its key", fixture(async ({ api, options, port }) => {
+  await api.configure(options)
+  for (const listen_host of ["https://example.test", "example.test", "0.0.0.0:3488", "127.0.0.2", "0.1.2.3", "255.255.255.255"]) {
+    await assert.rejects(api.configure({ ...options, listen_host }), { status: 400 })
+  }
+  for (const listen_port of [1023, 65536, 3487, 3430]) {
+    await assert.rejects(api.configure({ ...options, listen_port }), { status: 400 })
+  }
+  const occupied = occupy()
+  try {
+    await assert.rejects(api.configure({ ...options, listen_port: occupied.port, api_key: "B".repeat(40) }), { status: 409 })
+    assert.equal((await api.configure()).listen_port, port)
+    assert.deepEqual(await (await get(port)).json(), { data: [user] })
+    assert.equal(await (await get(occupied.port)).text(), "occupied")
+  } finally {
+    await occupied.stop(true)
+  }
+  await api.configure({ ...options, listen_host: "127.0.0.1" })
+  await assert.rejects(get(port))
+  assert.equal((await api.configure()).enabled, true)
+}))
+
+async function restart({ api, options, directory, make }) {
+  await api.configure(options)
+  // Save the synthetic installation, then release the old listener before boot.
+  const file = join(directory, "onboarding.json")
+  const saved = await readFile(file)
+  await api.configure({ enabled: false })
+  await writeFile(file, saved, { mode: 0o600 })
+  return make()
+}
+
+remote("boot restores the listener and a retired host stops serving authenticated calls", fixture(async context => {
+  const { port, state } = context
+  const restarted = await restart(context)
+  try {
+    state.current = false
+    await restarted.restore()
+    await assert.rejects(get(port))
+    state.current = true
+    await restarted.restore()
+    assert.deepEqual(await (await get(port)).json(), { data: [user] })
+    state.current = false
+    assert.equal((await get(port)).status, 403)
+    assert.equal(state.reads, 1)
+  } finally {
+    state.current = true
+    await restarted.configure({ enabled: false })
+  }
+}))
+
+remote("a new host can acquire the remote port after the previous host drains", fixture(async context => {
+  const { port } = context
+  const restarted = await restart(context)
+  const old = occupy(port)
+  try {
+    try {
+      await restarted.restore()
+      assert.ok((await restarted.configure()).listen_error)
+    } finally {
+      await old.stop(true)
+    }
+    const deadline = Date.now() + 3500
+    while (Date.now() < deadline && (await restarted.configure()).listen_error) await Bun.sleep(100)
+    assert.equal((await restarted.configure()).listen_error, undefined)
+    assert.deepEqual(await (await get(port)).json(), { data: [user] })
+  } finally {
+    await restarted.configure({ enabled: false })
+  }
+}))

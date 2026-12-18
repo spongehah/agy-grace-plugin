@@ -5,6 +5,7 @@ import { problem, readPrivate, writePrivate } from "./gateway.mjs"
 import { createWebClient, normalizeWebURL } from "./web.mjs"
 import { createAccountAPI } from "../modules/onboarding/api.mjs"
 import { defaultPort } from "./port.mjs"
+import { createListener, listenOptions, validateListener } from "./listener.mjs"
 
 // Preserve existing installations. This file stores the shared Web login
 // and external API key digest, never the plain Bearer credential.
@@ -18,8 +19,10 @@ const json = (value, status = 200) => Response.json(value, { status, headers: {
   "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
 } })
 
-export function createExternalAPI(enrollment, { directory = join(homedir(), ".config/agy-grace-plugin"), port = defaultPort, webFactory = createWebClient, sessionKey } = {}) {
+export function createExternalAPI(enrollment, { directory = join(homedir(), ".config/agy-grace-plugin"), port = defaultPort, webFactory = createWebClient, sessionKey, isCurrent = () => false } = {}) {
   let runtime, busy = false
+  let listenError, retry
+  const listener = createListener(handle, isCurrent)
   const endpoint = "http://127.0.0.1:" + port + root
 
   async function read() {
@@ -32,20 +35,45 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
     return null
   }
 
+  // A previous Magpie host can retain the remote port while draining.
+  async function restore(deadline = Date.now() + 11 * 60_000) {
+    function later() {
+      if (Date.now() < deadline) retry = setTimeout(() => restore(deadline), 1000)
+    }
+    if (busy) return later()
+    busy = true
+    try {
+      const stored = await read()
+      if (!stored?.listen_host || stored.listen_host === "127.0.0.1" || !await isCurrent()) return
+      validateListener(stored, port)
+      await listener.replace(stored)
+      listenError = undefined
+    } catch (error) {
+      listenError = error.status ? error.message : "请检查监听配置"
+      if (error.status === 409) later()
+    } finally { busy = false }
+  }
+
   // Configuration is accessible only over the paired plugin UI, not by API key.
   async function configure(body) {
-    const stored = await read()
-    if (body === undefined) return { enabled: !!stored, web_url: stored?.web_url || defaultURL, endpoint }
+    if (body === undefined) {
+      const stored = await read()
+      return { enabled: !!stored, web_url: stored?.web_url || defaultURL, endpoint,
+        ...listenOptions(stored, port), listen_error: listenError }
+    }
     if (busy) throw problem("对外接口操作进行中，请稍后重试", 409)
     busy = true
     try {
       if (body.enabled === false) {
-        await writePrivate(directory, filename, null)
+        await listener.replace(null, () => writePrivate(directory, filename, null))
+        clearTimeout(retry)
+        listenError = undefined
         await runtime?.ops.discard()
         runtime = null
         return { enabled: false }
       }
       if (body.enabled !== true) throw problem("请明确启用或停用对外 API")
+      const stored = await read()
       const web_url = normalizeWebURL(body.web_url)
       const web_key = body.web_key || (stored?.web_url === web_url ? stored.web_key : "")
       if (!web_key || typeof web_key !== "string") throw problem("请输入当前地址对应的 Web Key")
@@ -56,19 +84,24 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
       const admin = await readPrivate(directory, "admin.key")
       if (admin && (hash(admin) === digest || admin === web_key)) throw problem("请勿复用 Admin Key")
       if (key && stored?.web_key === key) throw problem("请勿复用 Web Key")
-      const config = { web_url, web_key, hash: digest }
+      const config = { web_url, web_key, hash: digest, ...listenOptions(stored, port) }
+      if (body.listen_host !== undefined) config.listen_host = body.listen_host
+      if (body.listen_port !== undefined) config.listen_port = body.listen_port
+      validateListener(config, port)
       const web = webFactory(config)
       await web.verify()
       const encoded = JSON.stringify(config)
       if (Buffer.byteLength(encoded) > 8191) throw problem("配置过长")
-      await writePrivate(directory, filename, encoded)
+      await listener.replace(config, () => writePrivate(directory, filename, encoded))
+      clearTimeout(retry)
+      listenError = undefined
       await runtime?.ops.discard()
       runtime = { fingerprint: hash(encoded), ops: createAccountAPI(enrollment, web) }
       return { enabled: true, web_url, endpoint }
     } finally { busy = false }
   }
 
-  async function handle(req) {
+  async function handle(req, remote) {
     try {
       // Only the service-to-service API accepts a Bearer key. No browser CORS.
       // Node's server-side fetch can set Sec-Fetch-Mode alone.
@@ -79,6 +112,7 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
       if (!match) throw unauthorized()
       const config = await read()
       if (!config || !timingSafeEqual(Buffer.from(config.hash), Buffer.from(hash(match[1])))) throw unauthorized()
+      if (remote && !await listener.accepts(remote, config)) throw problem("远程监听已失效", 403)
       const pathname = new URL(req.url).pathname
       if (!pathname.startsWith(root + "/agy/")) throw problem("接口不存在", 404)
       const path = pathname.slice((root + "/agy").length)
@@ -104,5 +138,5 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
       throw problem("请使用独立的 Admin 密钥")
     }
   }
-  return { configure, handle, checkAdmin, inUse: () => busy || !!runtime?.ops.active() }
+  return { configure, handle, checkAdmin, restore, inUse: () => busy || !!runtime?.ops.active() }
 }

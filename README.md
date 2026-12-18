@@ -27,11 +27,11 @@ magpie plugin add "$PWD/local-plugins/agy-grace-plugin"
 
 ### 服务端口
 
-插件页面的本机服务与对外 API 共用 `127.0.0.1:3487`，页面通过 Magpie Web 的转发路径访问。修改「服务端口」时，请选择 1024 到 65535 之间的空闲端口。插件通过 Magpie 的选项接口保存 `options.port`，监听地址仍为本机回环地址。请勿将整个端口暴露到外网。
+插件页面与 API 的本机入口共用 `127.0.0.1:3487`，页面通过 Magpie Web 的转发路径访问。修改「服务端口」时，请选择 1024 到 65535 之间的空闲端口，与远程 API 端口分开。插件通过 Magpie 的选项接口保存 `options.port`，本机入口始终只监听回环地址。请勿将整个端口暴露到外网。
 
 点击「保存端口并重载」后，插件会先检查端口是否可用。保存会重启共享插件宿主，请在空闲时修改。插件确认新服务可用后自动重载，验证失败会尝试恢复原端口。若页面无法打开，可在 Magpie「插件 → 已安装」的插件选项中仅修改 `port`，保留 `graceSession` 和其他选项，再刷新 Web 页面。
 
-若已配置对外 API，请同步更新本机调用地址及[反向代理配置](docs/api/README.md#跨服务器访问)中的端口。Magpie Web 自身的端口保持不变。
+修改后，请同步更新本机调用地址和指向本机入口的[反向代理配置](docs/api/README.md#跨服务器访问)。Magpie Web 自身的端口保持不变。
 
 ### 管理密钥
 
@@ -60,7 +60,9 @@ magpie plugin add "$PWD/local-plugins/agy-grace-plugin"
 
 默认关闭，启用时无需 Admin 密钥。在「插件设置 → 对外 API」中填写同一实例的 Magpie Web 地址和 Web Key，生成独立的 Grace API Key，复制到调用方的密钥存储后点击「验证并启用对外 API」。调用方只需 Grace API Key。
 
-详见[对外 API 文档](docs/api/README.md)中的认证和部署说明，以及 [agy-cli 账号接口](docs/api/agy/accounts.md)中的登录、文件导入和代理绑定示例。
+默认仅本机可访问。若需跨服务器调用，可在此处设置网卡 IPv4 地址和独立的远程 API 端口。远程端口仅提供 `/v1/agy/` 下的接口，使用明文 HTTP。请限制访问来源，并使用 VPN 或 HTTPS 反向代理，详见[跨服务器访问](docs/api/README.md#跨服务器访问)。
+
+[agy-cli 账号接口](docs/api/agy/accounts.md)支持在发起 OAuth 或导入登录文件时选择已有代理，也可随请求创建或复用命名代理。文件首次校验仍使用供应商默认代理。
 
 ## 使用
 

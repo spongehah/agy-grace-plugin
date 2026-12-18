@@ -16,7 +16,7 @@ export async function readBody(req) {
   return value
 }
 
-function accountQuery(req) {
+function listQuery(req, filters) {
   const query = {}
   for (const [key, raw] of new URL(req.url).searchParams) {
     const value = raw.trim()
@@ -25,10 +25,10 @@ function accountQuery(req) {
       const n = Number(value)
       if (!/^\d+$/.test(value) || !Number.isSafeInteger(n) || n < 1) throw problem("page 和 pageSize 必须是正整数")
       query[key] = key === "pageSize" ? Math.min(n, 1000) : n
-    } else if (["user", "account_id", "pin"].includes(key)) {
-      if (query.user || query.account_id || query.pin) throw problem("user、account_id 和 pin 只能指定一个")
+    } else if (filters.includes(key)) {
+      if (filters.some(filter => Object.hasOwn(query, filter))) throw problem(filters.join("、") + " 只能指定一个")
       query[key] = value
-    } else throw problem("仅支持 user、account_id、pin、page 和 pageSize 查询参数")
+    } else throw problem("仅支持 " + filters.join("、") + "、page 和 pageSize 查询参数")
   }
   return query
 }
@@ -230,9 +230,10 @@ export function createAccountAPI(enrollment, web, webKey) {
     })
     return { provider: ctx.provider, proxy_id: ctx.proxyId, verification_proxy: files.length ? "provider_default" : "skipped", results }
   }
+
   async function handle(req, path) {
-    if (req.method === "GET" && path === "/proxies") return { data: await enrollment.proxies() }
-    if (req.method === "GET" && path === "/accounts") return enrollment.accounts(accountQuery(req), web)
+    if (req.method === "GET" && path === "/proxies") return enrollment.proxies(listQuery(req, ["q", "proxy_id"]))
+    if (req.method === "GET" && path === "/accounts") return enrollment.accounts(listQuery(req, ["user", "account_id", "pin"]), web)
     if (req.method === "POST" && path === "/oauth/start") return start(await readBody(req))
     const match = /^\/oauth\/([a-zA-Z0-9_-]+)(?:\/(callback|cancel))?$/.exec(path)
     if (!match || req.method !== (match[2] ? "POST" : "GET")) throw notFound()

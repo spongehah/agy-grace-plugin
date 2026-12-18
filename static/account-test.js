@@ -7,11 +7,15 @@ async function testAccounts(accounts, previous = {}) {
   const name = a => a.name && a.name !== a.user ? a.name+" · "+a.user : a.user
   dialog(title, '<p id="testLoading" role="status">正在加载可测试的模型…</p>', "", null)
   const loading = $("testLoading")
-  let models
+  function catalog(page, q, model, signal) {
+    const params = new URLSearchParams({page,pageSize:20,q})
+    if (model) params.set("model",model)
+    return api("testmodels?"+params, {ids}, signal)
+  }
+  let initial
   try {
-    const result = await api("testmodels", {ids})
-    if (!result.models?.length) throw new Error("没有可测试的模型，请检查所选账号和 Magpie 的模型配置")
-    models = result.models
+    initial = await catalog(1,"",previous.model)
+    if (!initial.models?.length) throw new Error("没有可测试的模型，请检查所选账号和 Magpie 的模型配置")
   } catch (e) {
     if (modal.open && loading.isConnected) dialog(title, '<p class="danger">'+esc(e.message)+'</p>', "重新加载", () => testAccounts(accounts, previous))
     return
@@ -19,31 +23,89 @@ async function testAccounts(accounts, previous = {}) {
   // A closed or repurposed dialog no longer owns this catalog request.
   if (!modal.open || !loading.isConnected) return
 
-  const preview = accounts.map(a => '<div>'+esc(name(a))+(a.on ? "" : ' <span class="tag warn">已停用</span>')+'</div>').join("")
-  const choices = models.map(m => '<option value="'+esc(m.id)+'">'+esc(m.name || m.id)+' · '+number(m.count)+' / '+ids.length+' 个账号支持</option>').join("")
+  const preview = accounts.map(a => '<div>'+esc(name(a))+(a.on ? "" : ' <span class="tag warn">已停用</span>')+'</div>')
   dialog(title,
     '<p><strong class="tag warn">真实请求，会消耗额度，可能产生费用</strong></p>'+
     '<p>同时向每个所选账号发送一次测试请求。已停用的账号也可能收到请求，测试不会改变账号开关。</p>'+
-    (ids.length > 1 ? '<details><summary>查看所选账号</summary><div class="preview">'+preview+'</div></details>' : preview)+
-    '<p><label>模型<select id="testModel">'+choices+'</select></label><small id="testModelInfo"></small></p>'+
+    (ids.length > 1 ? '<details><summary>查看所选账号</summary>'+pagedPreview(preview)+'</details>' : preview[0])+
+    '<input id="testModelQuery" type="search" aria-label="搜索模型" placeholder="搜索模型名称或 ID" autocomplete="off">'+
+    '<div class="pair"><small id="testModelPage" role="status"></small><span class="spacer"></span>'+
+    '<button id="testModelRetry" hidden>重新加载</button><button id="testModelPrev">上一页</button><button id="testModelNext">下一页</button></div>'+
+    '<p><label>模型<select id="testModel"></select></label><small id="testModelInfo"></small></p>'+
     '<p><label>思考强度<select id="testEffort"></select></label></p>'+
     '<label>提示词<textarea id="testPrompt" rows="3" maxlength="8192" placeholder="留空使用 Hi"></textarea></label>',
     "开始测试", async () => {
+      if (picker.disabled || !picker.value) throw new Error("请选择测试模型")
       const data = {model:picker.value, effort:$("testEffort").value, prompt:$("testPrompt").value.trim() || "Hi"}
+      modal.removeEventListener("close",cancelCatalog)
       await run(data)
     })
-  const picker = $("testModel")
-  if (models.some(m => m.id === previous.model)) picker.value = previous.model
-  picker.onchange = () => {
-    const model = models[picker.selectedIndex]
-    const levels = model.efforts || []
-    $("testModelInfo").textContent = model.id+(model.count < ids.length ? " · 不支持此模型的账号将显示失败" : "")
-    const effort = $("testEffort")
+  const picker = $("testModel"), effort = $("testEffort"), search = $("testModelQuery")
+  const prev = $("testModelPrev"), next = $("testModelNext"), status = $("testModelPage"), retry = $("testModelRetry")
+  let selected = previous.model ? initial.models.find(m => m.id === previous.model) : initial.models[0]
+  let page, request, timer
+  const efforts = new Map([[previous.model,previous.effort]])
+  effort.onchange = () => efforts.set(picker.value,effort.value)
+  function select(model) {
+    selected = model
+    const levels = model?.efforts || []
+    $("testModelInfo").textContent = model
+      ? model.id+(model.count < ids.length ? " · 不支持此模型的账号将显示失败" : "")
+      : "原模型已不可用，请重新选择"
     effort.innerHTML = '<option value="">模型默认</option>'+levels.map(e => '<option value="'+esc(e)+'">'+esc(e)+'</option>').join("")
     effort.disabled = !levels.length
-    if (previous.model === model.id && levels.includes(previous.effort)) effort.value = previous.effort
+    if (model && levels.includes(efforts.get(model.id))) effort.value = efforts.get(model.id)
   }
-  picker.onchange()
+  function display(result) {
+    const {models,total,pageSize} = result
+    page = result.page
+    const pages = Math.max(1,Math.ceil(total/pageSize))
+    status.textContent = total ? "共 "+total+" 个模型 · "+page+" / "+pages+" 页" : "没有匹配的模型"
+    prev.disabled = page <= 1
+    next.disabled = page >= pages
+    // A search or page change must never silently switch the model sent on a paid test.
+    const outside = selected && !models.some(m => m.id === selected.id)
+    const choices = outside ? [selected,...models] : models
+    picker.innerHTML = (selected ? "" : '<option value="" disabled selected>请选择模型</option>')+
+      choices.map(m => '<option value="'+esc(m.id)+'">'+(outside && m===selected ? "已选（本页外）· " : "")+
+        esc(m.name || m.id)+' · '+number(m.count)+' / '+ids.length+' 个账号支持</option>').join("")
+    picker.disabled = false
+    picker.onchange = () => {
+      select(choices.find(m => m.id === picker.value))
+      if (outside && selected !== choices[0] && picker.options[0].value === choices[0].id) picker.remove(0)
+    }
+    if (selected) picker.value = selected.id
+    picker.onchange()
+  }
+  function cancelCatalog() {
+    clearTimeout(timer)
+    request?.abort()
+  }
+  function loadPage(target, delay = 0) {
+    cancelCatalog()
+    prev.disabled = next.disabled = picker.disabled = true
+    retry.hidden = true
+    status.textContent = "正在加载模型…"
+    timer = setTimeout(async () => {
+      if (!picker.isConnected) return
+      request = new AbortController()
+      const {signal} = request
+      try {
+        const result = await catalog(target,search.value.trim(),"",signal)
+        if (!signal.aborted && picker.isConnected) display(result)
+      } catch (error) {
+        if (signal.aborted || !picker.isConnected) return
+        status.textContent = error.message
+        retry.hidden = false
+        retry.onclick = () => loadPage(target)
+      }
+    },delay)
+  }
+  modal.addEventListener("close",cancelCatalog,{once:true})
+  search.oninput = () => loadPage(1,250)
+  prev.onclick = () => loadPage(page-1)
+  next.onclick = () => loadPage(page+1)
+  display(initial)
   $("testPrompt").value = previous.prompt ?? "Hi"
   picker.focus()
 

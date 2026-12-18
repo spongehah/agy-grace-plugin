@@ -3,13 +3,14 @@ import { readFileSync } from "node:fs"
 import { problem } from "./core/gateway.mjs"
 import { createExternalAPI } from "./core/external-api.mjs"
 import { checkPort, serviceProof } from "./core/port.mjs"
+import { previewPage } from "./modules/proxies/preview.mjs"
 
 const routes = new Set(["GET state", "GET lanes", "GET usage", "GET costs", "GET onboarding", "POST onboarding", "POST proxy", "POST probe", "POST preview", "POST import",
   "POST toggle", "POST refresh", "POST admin", "POST testmodels", "POST testaccount", "POST saveproxy", "POST deleteproxies",
   "GET settings", "POST settings", "POST checkport", "POST refreshbatch", "GET refreshbatch", "POST stoprefresh", "POST dismissrefresh",
-  "POST testaccounts", "POST probebatch"])
+  "POST testaccounts", "POST probebatch", "GET proxyoptions"])
 const types = { "index.html": "text/html", "app.css": "text/css", "app.js": "text/javascript", "account-test.js": "text/javascript",
-  "port.js": "text/javascript", "settings.js": "text/javascript" }
+  "port.js": "text/javascript", "settings.js": "text/javascript", "refresh-batch.js": "text/javascript", "import-preview.js": "text/javascript" }
 // Pin the UI to this loaded handler even if Git updates its files in place.
 const files = new Map(Object.entries(types).map(([name, type]) => [
   "/" + (name === "index.html" ? "" : name),
@@ -76,7 +77,8 @@ export function handler(manager, session, port, external = createExternalAPI(man
       const op = path.match(/^\/api\/([a-z]+)$/)?.[1]
       if (req.method === "GET" && op === "capabilities") return json({ admin: typeof manager.admin === "function" })
       if (!routes.has(req.method + " " + op)) throw problem("接口不存在", 404)
-      let body
+      const query = Object.fromEntries(url.searchParams)
+      let body = ["state","lanes","usage","proxyoptions"].includes(op) ? query : undefined
       if (op === "costs") {
         const hours = url.searchParams.get("hours")
         body = hours === "all" ? hours : Number(hours)
@@ -102,7 +104,8 @@ export function handler(manager, session, port, external = createExternalAPI(man
           if (result.endpoint) result.endpoint += "/agy"
           return json(result)
         }
-        return json(await manager[op](body))
+        if (op === "preview") return json(previewPage(await manager.preview(body), body))
+        return json(await manager[op](body, query))
       }
       finally { if (write) writing = false }
     } catch (err) {

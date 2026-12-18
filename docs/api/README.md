@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | [agy-cli 账号](agy/accounts.md) | `/v1/agy` | 查询账号、额度窗口、冷却和命名代理，通过 Google OAuth 或文件录入账号并指定代理 |
 
-**兼容性变更** `GET /v1/agy/accounts` 现在默认返回第 1 页，每页 100 条。需要完整列表的调用方请按响应中的 `page`、`pageSize` 和 `total` [逐页读取](agy/accounts.md#账号筛选与分页)。也可用 `user`、`account_id` 或 `pin` 精确查询单个账号。
+**兼容性变更** [代理列表](agy/accounts.md#代理筛选与分页)和[账号列表](agy/accounts.md#账号筛选与分页)均默认返回第 1 页，每页 100 条。以前通过一次 `GET /v1/agy/proxies` 读取全部代理的程序也需要改为逐页请求，直到响应中的 `page × pageSize >= total`。
 
 每条账号记录包含[官方额度与网关冷却](agy/accounts.md#官方额度与网关冷却)。查询不会主动刷新官方额度。筛选可用账号时，请同时检查额度更新时间和冷却数据来源。
 

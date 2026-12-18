@@ -5,7 +5,6 @@ document.documentElement.classList.toggle("dark", new URLSearchParams(location.s
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))
 const number = value => Number.isFinite(value) ? value.toLocaleString("zh-CN") : "—"
 const date = value => value ? new Date(value).toLocaleString("zh-CN", {hour12:false}) : "—"
-const lower = value => String(value ?? "").toLowerCase()
 const countWords = n => n >= 1e6 ? (n/1e6).toFixed(2)+"M" : n >= 1e3 ? (n/1e3).toFixed(1)+"K" : number(n)
 let tokenUnit = "auto"
 const tokenUnits = [["auto","自动"], ["1","Token"], ["1000","K Token"], ["1000000","M Token"]]
@@ -17,8 +16,9 @@ function tokenCell(n) {
   return '<td title="'+number(n)+' Token">'+amount+suffix+'</td>'
 }
 const selected = new Set(), openRows = new Set(), refreshing = new Set()
-let state = {accounts:[], proxies:[], warnings:[]}, lanes, filtered = [], proxyPage = false, page = 1
-let metric = "", descending = true, loading = false, pending = false, toastTimer, lastRead = "", readError = ""
+const accountChoices = new Map(), proxyChoices = new Map()
+let state = {accounts:[], proxies:[], warnings:[],total:0}, lanes, active, proxyPage = false, page = 1
+let metric = "", descending = true, loading, searchTimer, toastTimer, lastRead = "", readError = ""
 const hours = n => n % 24 === 0 ? n / 24 + "d" : n+"h"
 
 let switchingPort = false
@@ -109,41 +109,35 @@ function options(id, label, rows) {
   }
 }
 function choices() {
-  const unique = values => [...new Set(values.filter(Boolean))].sort().map(v => [v,v])
+  const pairs = key => {
+    const values = state.filters[key], current = $(key).value
+    // Keep an active filter visible even when the last matching row disappears.
+    return (current && !values.includes(current) ? [current,...values] : values).map(v => [v,v])
+  }
   options("status","全部状态", [
     ["reset-soon","一小时内重置"], ["in-flight","使用中"],
-    ...unique(state.accounts.flatMap(a => a.tags.map(t => t.label)))
+    ...pairs("status").filter(([v]) => !["reset-soon","in-flight"].includes(v))
   ])
-  options("pool","全部额度池", unique(state.accounts.flatMap(a => a.windows.map(w => w.pool))))
-  options("plan","全部套餐", unique(state.accounts.map(a => a.plan)))
-  options("proxy","全部代理", unique([...state.accounts.map(a => a.proxy.name), ...state.proxies.map(p => p.name)]))
+  options("pool","全部额度池",pairs("pool"))
+  options("plan","全部套餐",pairs("plan"))
+  options("proxy","全部代理",pairs("proxy"))
+  $("proxy").dataset.current = $("proxy").value
+  if (state.moreProxies) {
+    const more = new Option("搜索更多代理…","")
+    more.dataset.more = "true"
+    $("proxy").add(more)
+  }
 }
-const cooling = t => t.cooldown && Date.parse(t.until) > Date.now()
 const metrics = [
-  ["","全部账号","",() => true],
-  ["on","已启用","ok",a => a.on],
-  ["rest","冷却 / 限流","warn",a => a.tags.some(cooling)],
-  ["quota","配额耗尽","warn",a => a.tags.some(t => t.cooldown === "quota" && cooling(t)) ||
-    a.windows.some(w => w.used === 100 && current(w))],
-  ["off","已停用","",a => !a.on],
-  ["google","Google 已停用","bad",a => a.tags.some(t => t.googleDisabled && (!t.cooldown || cooling(t)))],
+  ["","全部账号",""], ["on","已启用","ok"], ["rest","冷却 / 限流","warn"],
+  ["quota","配额耗尽","warn"], ["off","已停用",""], ["google","Google 已停用","bad"],
 ]
 let nextMetricExpiry = Infinity
 function overview() {
-  // Include hidden pages in the expiry schedule without rescanning every
-  // account on each countdown tick.
-  const now = Date.now()
-  nextMetricExpiry = Infinity
-  for (const account of state.accounts) {
-    for (const t of account.tags) {
-      if (!t.cooldown && t.timing !== "reset") continue
-      const at = Date.parse(t.until)
-      if (at > now && at < nextMetricExpiry) nextMetricExpiry = at
-    }
-  }
+  nextMetricExpiry = state.nextMetricExpiry ?? Infinity
   const current = document.activeElement?.dataset.metric
-  $("metrics").innerHTML = metrics.map(([id,text,tone,test]) =>
-    '<button data-metric="'+id+'" class="'+tone+'" aria-pressed="'+(id===metric)+'">'+text+'<b>'+state.accounts.filter(test).length+'</b></button>'
+  $("metrics").innerHTML = metrics.map(([id,text,tone]) =>
+    '<button data-metric="'+id+'" class="'+tone+'" aria-pressed="'+(id===metric)+'">'+text+'<b>'+state.metrics[id || "all"]+'</b></button>'
   ).join("") + '<div>实时并发<b id="active"></b></div>'
   if (current != null) $("metrics").querySelector('[data-metric="'+current+'"]')?.focus({preventScroll:true})
 }
@@ -155,43 +149,6 @@ function current(w) {
   return !w.stale && w.used != null && !(w.resetsAt && Date.parse(w.resetsAt) <= Date.now())
 }
 const usageOf = a => a.usage.find(u => String(u.hours) === $("period").value)
-function order(a, key) {
-  const u = usageOf(a)
-  switch (key) {
-    case "joined": return Date.parse(a.joinedAt)
-    case "quota": return Math.min(...windowsOf(a).filter(current).map(w => 100-w.used))
-    case "reset": return Math.min(...windowsOf(a).filter(current).map(w => Date.parse(w.resetsAt)).filter(Number.isFinite))
-    case "last": return Date.parse(a.lastUsed)
-    case "busy": return lanes ? lanes[a.id]?.busy || 0 : null
-    case "calls": return u?.calls
-    case "tokens": return u ? u.input+u.output : null
-    case "cost": return u && costOf(a.id, u)
-  }
-}
-function matchesStatus(a) {
-  const key = $("status").value
-  if (key === "in-flight") return lanes?.[a.id]?.busy > 0
-  if (key === "reset-soon") return windowsOf(a).some(w => current(w) && Date.parse(w.resetsAt) <= Date.now()+3600000)
-  return !key || a.tags.some(t => t.label === key)
-}
-function filterRows() {
-  const q = lower($("query").value.trim())
-  if (proxyPage) return state.proxies.filter(p => lower(p.name+" "+p.url).includes(q))
-  const test = metrics.find(m => m[0]===metric)[3]
-  const rows = state.accounts.filter(a => test(a) &&
-    lower([a.user,a.name,a.proxy.name,a.proxy.url].join(" ")).includes(q) &&
-    matchesStatus(a) &&
-    (!$("plan").value || a.plan === $("plan").value) &&
-    (!$("proxy").value || a.proxy.name === $("proxy").value) &&
-    (!$("pool").value || windowsOf(a).length))
-  const key = $("sort").value
-  if (key) rows.sort((a,b) => {
-    const x = order(a,key), y = order(b,key)
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return Number.isFinite(x) ? -1 : Number.isFinite(y) ? 1 : 0
-    return descending ? y-x : x-y
-  })
-  return rows
-}
 function meter(w) {
   const label = w.span ? hours(w.span/3600) : w.name || "额度"
   const valid = current(w), value = valid ? Math.min(100, Math.max(0,w.used)) : 0
@@ -251,11 +208,14 @@ $("rows").addEventListener("change", event => {
   tokenUnit = event.target.value
   draw()
 })
-// Every response covers all accounts. Load extra periods only for visible
-// details, limiting concurrent gateway scans and keeping slow replies separate.
+// Poll just the visible IDs. Page order can change independently of the page number.
+function visibleQuery() {
+  return new URLSearchParams({ids:state.accounts.map(a => a.id).join(","),pageSize:state.pageSize}).toString()
+}
 const prices = new Map(), fetching = new Set()
 function readCosts(rows) {
   if (proxyPage || !rows.length || document.hidden) return
+  const scope = visibleQuery()
   const wanted = new Set([$("period").value])
   if (rows.some(a => openRows.has(a.id))) {
     for (const option of $("period").options) wanted.add(option.value)
@@ -265,9 +225,9 @@ function readCosts(rows) {
     if (fetching.has(period) || Date.now() - (prices.get(period)?.requested ?? 0) < 30000) continue
     const requested = Date.now()
     fetching.add(period)
-    api("costs?hours="+period).catch(() => null).then(result => {
+    api("costs?hours="+period+"&"+scope).catch(() => null).then(result => {
       fetching.delete(period)
-      prices.set(period, { requested, ...result })
+      if (scope === visibleQuery()) prices.set(period, { requested, ...result })
       if (!proxyPage) draw()
     })
   }
@@ -314,9 +274,10 @@ function country(code) {
   return /^[A-Z]{2}$/.test(loc) && regions ? regions.of(loc) || loc : loc
 }
 function reconcileProbes() {
-  const current = new Map(state.proxies.map(p => [p.id,p.testKey]))
-  for (const [id,key] of proxySelection) if (current.get(id) !== key) proxySelection.delete(id)
-  for (const [id,r] of probeResults) if (current.get(id) !== r.key) probeResults.delete(id)
+  for (const p of state.proxies) {
+    if (proxySelection.get(p.id) !== p.testKey) proxySelection.delete(p.id)
+    if (probeResults.get(p.id)?.key !== p.testKey) probeResults.delete(p.id)
+  }
 }
 function probeCells(p) {
   const result = probeResults.get(p.id)
@@ -335,31 +296,30 @@ function probeCells(p) {
   return '<td class="probe-status">'+status+'</td><td class="probe-latency">'+latency+'</td><td class="probe-location">'+location+'</td>'
 }
 function proxyRow(p) {
-  const matches = state.accounts.filter(a => a.proxy.name === p.name)
   const disabled = !canProbe(p), checked = proxySelection.has(p.id)
   return '<tr data-proxy-id="'+esc(p.id)+'" class="'+(checked?"checked":"")+'">'+
     '<td><input type="checkbox" aria-label="选择代理 '+esc(p.name)+'" '+(checked?"checked":"")+'></td>'+
     '<td><strong>'+esc(p.name)+'</strong></td><td>'+esc(p.url)+'</td>'+probeCells(p)+
-    '<td>'+number(p.uses)+'</td><td><button data-proxy="'+esc(p.name)+'">'+matches.length+' 个账号 →</button></td>'+
+    '<td>'+number(p.uses)+'</td><td><button data-proxy="'+esc(p.name)+'">'+p.accountCount+' 个账号 →</button></td>'+
     '<td><button data-probe '+(disabled || probing?"disabled":"")+'>测试</button>'+
     '<button data-edit-proxy '+(p.editable ? "" : 'disabled title="请在 Magpie 网络设置中编辑此代理"')+'>编辑</button>'+
     '<button data-delete-proxy class="danger">删除</button></td></tr>'
 }
-function probeTargets() {
-  return filtered.filter(p => canProbe(p) && (!proxySelection.size || proxySelection.has(p.id)))
-}
 function drawProbeBar() {
+  for (const p of state.proxies) if (proxySelection.has(p.id)) proxyChoices.set(p.id,p)
+  for (const id of proxyChoices.keys()) if (!proxySelection.has(id)) proxyChoices.delete(id)
   const visible = [...$("rows").querySelectorAll("tr[data-proxy-id] input:enabled")]
   const selected = visible.filter(input => input.checked).length
   $("probeCheck").disabled = !visible.length
   $("probeCheck").checked = selected > 0 && selected === visible.length
   $("probeCheck").indeterminate = selected > 0 && selected < visible.length
-  const n = probeTargets().length, count = proxySelection.size
-  $("probeAll").disabled = !filtered.length
+  const count = proxySelection.size
+  const n = count ? [...proxyChoices.values()].filter(canProbe).length : state.probeCount
+  $("probeAll").disabled = !state.total || gathering
   $("probeClear").hidden = !count
   $("proxyDelete").hidden = !count
   $("proxyDelete").textContent = "删除已选（"+count+"）"
-  $("probeRun").disabled = !!probing || !n
+  $("probeRun").disabled = !!probing || gathering || !n
   $("probeRun").textContent = count ? "测试已选（"+n+"）" : "测试全部筛选结果（"+n+"）"
   $("probeRun").title = "SSH 代理需在 Magpie 网络设置中测试"
   $("probeStop").hidden = !probing
@@ -413,7 +373,7 @@ async function runProbes(items) {
     (job.skipped ? " · 配置变更，跳过 "+job.skipped : ""))
 }
 function drawLanes() {
-  if ($("active")) $("active").textContent = lanes ? state.accounts.reduce((n,a) => n + (lanes[a.id]?.busy || 0),0) : "—"
+  if ($("active")) $("active").textContent = active ?? "—"
   for (const cell of $("rows").querySelectorAll("[data-lane]")) {
     const id = cell.dataset.lane, lane = lanes?.[id]
     const limit = lane?.limit ?? state.accounts.find(a => a.id===id)?.limit
@@ -422,6 +382,10 @@ function drawLanes() {
 }
 let dragging = false
 function drawSelection() {
+  for (const {id,name,user,proxy,on} of state.accounts) {
+    if (selected.has(id)) accountChoices.set(id,{id,name,user,proxy:{name:proxy.name},on})
+  }
+  for (const id of accountChoices.keys()) if (!selected.has(id)) accountChoices.delete(id)
   // A later selection, even of the same account, belongs to the user.
   if (batchSelection) for (const id of batchSelection) if (!selected.has(id)) batchSelection.delete(id)
   const visible = [...$("rows").querySelectorAll("tr[data-id]")]
@@ -432,29 +396,27 @@ function drawSelection() {
   // Keep the table under the pointer while starting or clearing a selection.
   if (!dragging) $("batch").hidden = !selected.size || proxyPage
   $("selected").textContent = "已选 "+selected.size+" 项"
-  $("all").textContent = "选择全部筛选结果（"+filtered.length+"）"
+  $("all").textContent = "选择全部筛选结果（"+state.total+"）"
+  $("all").disabled = gathering
   for (const action of ["on","off"]) $("batch").querySelector('[data-action="'+action+'"]').disabled = !state.admin
   if (!dragging) drawRefreshButtons()
 }
 function draw(reset = false) {
   if (dragging) return
-  if (reset) page = 1
-  filtered = filterRows()
-  const size = Number($("size").value), pages = Math.ceil(filtered.length / size) || 1
-  page = Math.min(page,pages)
-  const rows = filtered.slice((page-1)*size,page*size)
+  const pages = Math.ceil(state.total / state.pageSize) || 1
+  const rows = proxyPage ? state.proxies : state.accounts
   const focus = document.activeElement, row = focus.closest("tr[data-id]")
   const scroll = document.querySelector(".scroll"), top = scroll.scrollTop, left = scroll.scrollLeft
   $("rows").innerHTML = rows.map(proxyPage ? proxyRow : accountRow).join("") ||
-    '<tr><td class="empty" colspan="'+(proxyPage?9:10)+'">'+(readError ? "暂时无法读取数据" : state.accounts.length || proxyPage ? "没有匹配的记录" : "未发现 agy-cli 账号")+'</td></tr>'
+    '<tr><td class="empty" colspan="'+(proxyPage?9:10)+'">'+(readError ? "暂时无法读取数据" : state.metrics?.all || proxyPage ? "没有匹配的记录" : "未发现 agy-cli 账号")+'</td></tr>'
   if (row && !reset) {
     const target = [...$("rows").querySelectorAll("tr[data-id]")].find(tr => tr.dataset.id === row.dataset.id)
     target?.querySelector(focus.dataset.action ? '[data-action="'+focus.dataset.action+'"]' : "input")?.focus({preventScroll:true})
   }
-  $("count").textContent = "共 "+filtered.length+" 项"
-  $("page").textContent = page+" / "+pages
-  $("prev").disabled = page===1
-  $("next").disabled = page===pages
+  $("count").textContent = "共 "+state.total+" 项"
+  $("page").textContent = (state.page || 1)+" / "+pages
+  $("prev").disabled = !state.page || state.page===1
+  $("next").disabled = !state.page || state.page>=pages
   drawSelection()
   if (proxyPage) drawProbeBar()
   drawLanes()
@@ -464,37 +426,90 @@ function draw(reset = false) {
 }
 
 function warnings() {
-  $("warning").textContent = [...new Set([readError,...state.warnings,!lanes && lastRead && "实时并发暂不可用。"].filter(Boolean))].join("\n")
+  $("warning").textContent = [...new Set([readError,...state.warnings,!proxyPage && lanes === null && "实时并发暂不可用。"].filter(Boolean))].join("\n")
 }
-async function reload() {
-  if (loading) { pending = true; return }
-  loading = $("reload").disabled = true
+function listQuery() {
+  const params = new URLSearchParams({view:proxyPage ? "proxies" : "accounts",q:$("query").value.trim(),page,pageSize:$("size").value})
+  if (!proxyPage) {
+    for (const id of ["status","proxy","plan","pool","sort","period"]) params.set(id,$(id).value)
+    params.set("direction",descending ? "desc" : "asc")
+    params.set("metric",metric)
+  }
+  return params
+}
+function clearSelection() {
+  selected.clear()
+  accountChoices.clear()
+  proxySelection.clear()
+  proxyChoices.clear()
+  batchSelection?.clear()
+}
+function lockList(locked) {
+  for (const id of ["rows","batch","check","probeCheck","probeAll","probeClear","probeRun","proxyDelete","prev","next"]) $(id).inert = locked
+  $("list").setAttribute("aria-busy",String(locked))
+}
+async function reload(reset = false) {
+  clearTimeout(searchTimer)
+  searchTimer = null
+  loading?.abort()
+  const request = loading = new AbortController()
+  $("reload").disabled = true
+  if (reset) lockList(true)
   try {
-    state = await api("state")
-    reconcileProbes()
-    const ids = new Set(state.accounts.map(a => a.id))
-    for (const set of [selected,openRows]) for (const id of set) if (!ids.has(id)) set.delete(id)
-    choices()
-    overview()
+    const result = await api("state?"+listQuery(),undefined,request.signal)
+    if (request !== loading) return
+    const key = proxyPage ? "proxyRevision" : "revision"
+    if (state[key] && state[key] !== result[key] && (selected.size || proxySelection.size)) {
+      clearSelection()
+      notify("配置或账号已变更，请重新勾选")
+    }
+    const previous = visibleQuery()
+    state = result
+    page = state.page
+    if (previous !== visibleQuery()) {
+      prices.clear()
+      lanes = undefined
+    }
+    if (proxyPage) reconcileProbes()
+    else { choices(); overview() }
     readError = ""
     lastRead = new Date().toLocaleTimeString("zh-CN",{hour12:false})
     $("updated").textContent = "更新于 "+lastRead
-    draw()
-    poll()
-  } catch (e) { readError = e.message; if (!lastRead) draw() }
-  finally {
-    loading = $("reload").disabled = false
-    warnings()
-    if (pending) { pending = false; reload() }
+    draw(reset)
+    if (!proxyPage && Object.hasOwn(state,"concurrency")) {
+      lanes = state.concurrency?.lanes ?? null
+      active = state.concurrency?.active ?? null
+      drawLanes()
+    } else if (!proxyPage) poll()
+  } catch (e) {
+    if (loading !== request) return
+    readError = e.message
+    if (reset || !lastRead) {
+      state = {accounts:[],proxies:[],warnings:[],total:0}
+      clearSelection()
+      draw()
+    }
+  } finally {
+    if (loading === request) {
+      loading = null
+      $("reload").disabled = false
+      lockList(false)
+      warnings()
+    }
   }
+}
+function autoReload() {
+  if (!document.hidden && !modal.open && !loading && !searchTimer && !dragging && !gathering) reload()
 }
 let updatingUsage = false
 async function updateUsage() {
-  if (updatingUsage || loading || proxyPage || document.hidden || modal.open || !state.accounts.length) return
+  if (updatingUsage || loading || searchTimer || proxyPage || document.hidden || modal.open) return
+  if (["last","calls","tokens"].includes($("sort").value)) return autoReload()
+  if (!state.accounts.length) return
   updatingUsage = true
   const original = state
   try {
-    const {stats} = await api("usage")
+    const {stats} = await api("usage?"+visibleQuery())
     if (state !== original || proxyPage || modal.open) return
     let changed = false
     for (const a of state.accounts) {
@@ -510,16 +525,26 @@ async function updateUsage() {
   } finally { updatingUsage = false }
 }
 
-let polling = false
-async function poll() {
-  if (polling || document.hidden || proxyPage) return
-  polling = true
-  try { lanes = (await api("lanes")).lanes } catch { lanes = null }
-  finally {
-    polling = false
-    warnings()
-    if (($("sort").value==="busy" || $("status").value==="in-flight") && !$("modal").open) draw()
-    else drawLanes()
+let polling
+async function poll(tick = false) {
+  if (document.hidden || proxyPage || searchTimer) return
+  if (tick && ($("sort").value==="busy" || $("status").value==="in-flight")) return autoReload()
+  const original = state
+  if (polling === original || !state.page) return
+  polling = original
+  try {
+    const result = await api("lanes?"+visibleQuery())
+    if (original !== state) return
+    lanes = result.lanes
+    active = result.active
+  } catch {
+    if (original === state) { lanes = null; active = null }
+  } finally {
+    if (polling === original) {
+      polling = null
+      warnings()
+      drawLanes()
+    }
   }
 }
 function setDirection(down) {
@@ -527,18 +552,21 @@ function setDirection(down) {
   $("direction").textContent = descending ? "↓" : "↑"
   $("direction").setAttribute("aria-label", descending ? "降序" : "升序")
 }
-function resetFilters() {
+function resetFilters(nextMetric = "", proxy = "") {
   for (const id of ["query","status","pool","plan","proxy"]) $(id).value = ""
   $("sort").value = "joined"
   $("direction").disabled = false
   setDirection(true)
-  metric = ""
-  selected.clear()
-  proxySelection.clear()
-  overview()
-  draw(true)
+  metric = nextMetric
+  if (proxy) {
+    $("proxy").add(new Option(proxy,proxy))
+    $("proxy").value = proxy
+  }
+  clearSelection()
+  page = 1
+  reload(true)
 }
-function navigate(proxies) {
+function navigate(proxies, proxy = "") {
   proxyPage = proxies
   $("accounts").setAttribute("aria-pressed",String(!proxies))
   $("proxies").setAttribute("aria-pressed",String(proxies))
@@ -547,8 +575,10 @@ function navigate(proxies) {
   $("query").placeholder = proxies ? "搜索代理名称或地址" : "搜索邮箱、别名、代理名称或地址"
   $("note").textContent = proxies ? "测试通过代理访问 Cloudflare，悬停在国家或地区上可查看出口 IP。命名代理由 Magpie 共用，更名不影响原有绑定。" :
     "在账号行空白处上下拖动可批量勾选，从已选行拖动可取消勾选。点击账号查看明细，行内刷新会向 agy 请求该账号的额度。"
-  resetFilters()
-  if (!proxies && lastRead) { poll(); drawRefreshResults() }
+  nextMetricExpiry = Infinity
+  $("batch").hidden = $("refreshTask").hidden = true
+  resetFilters("",proxy)
+  if (!proxies) drawRefreshResults()
 }
 
 // Every edit owns the revision that was on screen when it was opened.
@@ -571,14 +601,86 @@ function dialog(title, html, label, submit) {
 }
 modal.oncancel = e => { if ($("close").disabled) e.preventDefault() }
 $("close").onclick = () => modal.close()
-modal.onclose = () => { $("commit").onclick = null; $("body").replaceChildren() }
+modal.onclose = () => { $("commit").onclick = null; $("body").replaceChildren(); previewLines = [] }
+
+// These are immutable receipts or already selected rows, independent of the live list.
+let previewLines = []
+function pagedPreview(lines,id = "") {
+  previewLines = lines
+  return '<div class="preview" '+(id ? 'id="'+id+'"' : "")+'>'+previewContent(1)+'</div>'
+}
+function previewContent(page) {
+  const pages = Math.ceil(previewLines.length/20)
+  const nav = pages <= 1 ? "" : '<div class="bar"><button data-preview="'+(page-1)+'" '+(page===1?"disabled":"")+'>上一页</button>'+
+    '<span>'+page+' / '+pages+' · '+previewLines.length+' 项</span><button data-preview="'+(page+1)+'" '+(page===pages?"disabled":"")+'>下一页</button></div>'
+  return nav+previewLines.slice((page-1)*20,page*20).join("")
+}
+$("body").addEventListener("click",event => {
+  const button = event.target.closest("[data-preview]")
+  if (!button) return
+  const box = button.closest(".preview")
+  box.innerHTML = previewContent(Number(button.dataset.preview))
+  box.scrollTop = 0
+})
+const pickerFields = '<input id="find" placeholder="查找代理名称或地址" aria-label="查找代理"><select id="pick" aria-label="选择代理"></select>'+
+  '<div class="bar"><button id="pickPrev">上一页</button><span id="pickPage"></span><button id="pickNext">下一页</button></div>'
+function filterProxy() {
+  const select = $("proxy")
+  select.value = select.dataset.current || ""
+  dialog("按代理筛选账号",pickerFields,"应用筛选",async () => {
+    const name = $("pick").selectedOptions[0]?.dataset.name
+    if (!name) throw new Error("请选择代理")
+    if (![...select.options].some(o => o.value === name)) select.add(new Option(name,name))
+    select.value = name
+    modal.close()
+    select.onchange()
+  })
+  proxyPicker(true)
+  $("find").focus()
+}
+function proxyPicker(filter = false) {
+  const input = $("find"), pick = $("pick")
+  let page = 1, timer, version = 0
+  pick.onchange = () => { if (!filter) $("custom").hidden = pick.value !== "custom" }
+  function load(n,delay = 0) {
+    const request = ++version, q = input.value.trim()
+    clearTimeout(timer)
+    pick.replaceChildren(new Option("正在加载代理…","none"))
+    pick.onchange()
+    $("pickPrev").disabled = $("pickNext").disabled = true
+    timer = setTimeout(async () => {
+      if (!input.isConnected) return
+      try {
+        const result = await api("proxyoptions?"+new URLSearchParams({q,page:n,pageSize:20}))
+        if (request !== version || !input.isConnected) return
+        page = result.page
+        pick.innerHTML = '<option value="none" selected disabled>选择目标代理</option>'+(!filter && !q ? '<option value="">继承供应商代理</option><option value="direct">直连</option><option value="custom">自定义代理地址</option>' : "") +
+          result.proxies.map(p => '<option value="@'+esc(p.id)+'" data-name="'+esc(p.name)+'">'+esc(p.name+" · "+p.url)+'</option>').join("")
+        const pages = Math.ceil(result.total/result.pageSize) || 1
+        $("pickPrev").disabled = page <= 1
+        $("pickNext").disabled = page >= pages
+        $("pickPage").textContent = page+" / "+pages+" · "+result.total+" 个代理"
+        $("problem").textContent = ""
+      } catch (error) {
+        if (request === version && input.isConnected) {
+          pick.replaceChildren(new Option("加载失败，请重新搜索","none"))
+          $("problem").textContent = error.message
+        }
+      }
+    },delay)
+  }
+  input.oninput = () => load(1,200)
+  $("pickPrev").onclick = () => load(page-1)
+  $("pickNext").onclick = () => load(page+1)
+  load(1)
+}
 
 function edit(action, accounts) {
   if (action==="test") return testAccounts(accounts)
-  const {revision,proxies} = state
+  const {revision} = state
   const ids = accounts.map(a => a.id)
   if (!ids.length) return
-  const preview = '<div class="preview">'+accounts.map(a => '<div class="line"><b>'+esc(a.user)+'</b><span>'+esc(a.proxy.name)+'</span><span>'+(a.on?"已启用":"已停用")+'</span></div>').join("")+'</div>'
+  const preview = pagedPreview(accounts.map(a => '<div class="line"><b>'+esc(a.user)+'</b><span>'+esc(a.proxy.name)+'</span><span>'+(a.on?"已启用":"已停用")+'</span></div>'))
   if (action==="refresh") {
     dialog("批量刷新额度 · "+ids.length+" 项", preview+
       '<label>并发数<input id="refreshConcurrency" type="number" required min="1" value="'+ids.length+'"></label>'+
@@ -587,7 +689,7 @@ function edit(action, accounts) {
       "开始刷新", () => refreshBatch(ids))
   } else if (action==="proxy") {
     dialog("设置账号默认代理 · "+ids.length+" 项", preview+
-      '<input id="find" placeholder="查找代理名称或地址" aria-label="查找代理"><select id="pick" aria-label="选择代理"></select>'+
+      pickerFields+
       '<input id="custom" type="password" autocomplete="new-password" placeholder="自定义代理 URL" hidden>'+
       '<small>模型专属配置优先。已有进程可能继续使用原代理。</small>', "确认设置", async () => {
         const choice = $("pick").value
@@ -599,192 +701,19 @@ function edit(action, accounts) {
         selected.clear()
         reload()
       })
-    $("pick").onchange = () => { $("custom").hidden = $("pick").value !== "custom" }
-    $("find").oninput = () => {
-      const q = lower($("find").value.trim())
-      $("pick").innerHTML = '<option value="none" selected disabled>选择目标代理</option>'+(!q ? '<option value="">继承供应商代理</option><option value="direct">直连</option><option value="custom">自定义代理地址</option>' : "") +
-        proxies.filter(p => lower(p.name+" "+p.url).includes(q)).map(p => '<option value="@'+esc(p.id)+'">'+esc(p.name+" · "+p.url)+'</option>').join("")
-      $("pick").onchange()
-    }
-    $("find").oninput()
+    proxyPicker()
   } else {
     const on = action==="on", title = on ? "启用" : "停用"
     dialog(title+"账号 · "+ids.length+" 项",preview+"<p>仅更改所列账号的启停状态，Magpie 可能相应调整首选账号及关联模型。</p>", "确认"+title, async () => {
       const {results} = await api("toggle",{ids,revision,on})
-      const lines = results.map(r => '<p>'+esc(accounts.find(a => a.id===r.id)?.user)+" · "+(r.ok?"成功":esc(r.error || "未完成"))+"</p>").join("")
-      dialog("操作结果",lines,"",null)
+      const users = new Map(accounts.map(a => [a.id,a.user]))
+      const lines = results.map(r => '<p>'+esc(users.get(r.id))+" · "+(r.ok?"成功":esc(r.error || "未完成"))+"</p>")
+      dialog("操作结果",pagedPreview(lines),"",null)
       selected.clear()
       reload()
     })
   }
 }
-const refreshLabels = { queued:"排队中", running:"读取中", updated:"已更新", unchanged:"未取得新读数", failed:"读取失败", skipped:"已跳过" }
-const batchOutcomes = new Map()
-let batchJob, batchSelection, batchTimer, batchVersion = 0, stopping = false
-let hideBatchTimer, dismissedJob, dismissingJob
-
-async function refreshOne(a) {
-  refreshing.add(a.id)
-  try {
-    const result = await api("refresh",{id:a.id})
-    return result.outcome || "unchanged"
-  } finally { refreshing.delete(a.id) }
-}
-async function refresh(a) {
-  const task = refreshOne(a)
-  draw()
-  try { notify(a.user+" · "+refreshLabels[await task]) }
-  catch (e) { notify(e.message) }
-  finally { await reload(); draw() }
-}
-
-// Progress lives on the server. Update visible controls without replacing the table.
-function drawRefreshButtons() {
-  $("refreshTask").hidden = proxyPage || !batchJob
-  if (proxyPage) return
-  const button = $("batch").querySelector('[data-action="refresh"]')
-  const overlap = [...selected].some(id => refreshing.has(id))
-  button.disabled = !!batchJob?.running || overlap
-  button.title = batchJob?.running ? "已有批量任务正在进行" : overlap ? "所选账号正在单独刷新" : ""
-  for (const row of $("rows").querySelectorAll("tr[data-id]")) {
-    const id = row.dataset.id, action = row.querySelector('[data-action="refresh"]')
-    const status = refreshing.has(id) ? "running" : batchOutcomes.get(id)
-    action.disabled = status === "running" || status === "queued"
-    action.textContent = action.disabled ? refreshLabels[status] : "刷新"
-  }
-}
-function drawRefreshResults() {
-  if (!batchJob || $("refreshResults").hidden || proxyPage) return
-  const tones = {updated:"ok", failed:"bad", running:"info", unchanged:"warn"}
-  $("refreshResults").innerHTML = batchJob.items.map(item =>
-    '<div class="pair"><span class="tag '+(tones[item.outcome] || "")+'">'+refreshLabels[item.outcome]+'</span>'+
-    '<span>'+esc(item.user)+'</span><span class="muted">'+esc(item.error)+'</span></div>').join("")
-}
-function showBatch(job, started = false) {
-  clearTimeout(hideBatchTimer)
-  // A response sent just before expiry can arrive after the panel has closed.
-  if (job && job.id === dismissedJob) job = null
-  const previous = batchJob
-  if (job?.id !== previous?.id) {
-    batchSelection = started ? new Set(job.items.map(item => item.id)) : null
-    $("refreshResults").hidden = true
-    $("refreshResults").replaceChildren()
-    $("refreshDetails").setAttribute("aria-expanded","false")
-    $("refreshDetails").textContent = "查看明细"
-  }
-  batchJob = job
-  batchOutcomes.clear()
-  if (job) {
-    const counts = {updated:0,unchanged:0,failed:0,skipped:0,queued:0,running:0}
-    for (const item of job.items) {
-      batchOutcomes.set(item.id,item.outcome)
-      counts[item.outcome]++
-    }
-    const total = job.items.length, done = total-counts.queued-counts.running
-    $("refreshProgress").max = total
-    $("refreshProgress").value = done
-    $("refreshState").textContent = !job.running ? "批量刷新结束" : job.stopping ? "等待已发出的请求完成" : "后台刷新额度"
-    $("refreshSummary").textContent = done+" / "+total+" · 并发上限 "+job.concurrency+" · 已更新 "+counts.updated+
-      " · 未取得新读数 "+counts.unchanged+" · 失败 "+counts.failed+" · 跳过 "+counts.skipped
-    $("stopRefresh").hidden = !job.running
-    $("stopRefresh").disabled = !counts.queued || job.stopping || stopping
-    $("dismissRefresh").hidden = job.running
-    $("dismissRefresh").disabled = dismissingJob === job.id
-    drawRefreshResults()
-    if (!job.running && Number.isFinite(job.hideInMs)) {
-      hideBatchTimer = setTimeout(() => {
-        if (batchJob !== job) return
-        dismissedJob = job.id
-        showBatch(null)
-      },Math.max(0,job.hideInMs))
-    }
-  }
-  drawRefreshButtons()
-  if (job?.running) {
-    if (!document.hidden) batchTimer = setTimeout(readBatch,1000)
-  } else if (started || previous?.running) {
-    // Only reconcile selections that still belong to the batch started in this tab.
-    if (batchSelection) for (const id of batchSelection) if (batchOutcomes.get(id)==="updated") selected.delete(id)
-    batchSelection = null
-    reload()
-  }
-}
-async function readBatch() {
-  if (stopping || switchingPort || document.hidden) return
-  clearTimeout(batchTimer)
-  const version = ++batchVersion
-  try {
-    const {job} = await api("refreshbatch")
-    if (version === batchVersion) showBatch(job)
-  } catch {
-    if (version !== batchVersion || !batchJob?.running) return
-    $("refreshState").textContent = "进度读取失败，正在重试"
-    batchTimer = setTimeout(readBatch,1000)
-  }
-}
-async function refreshBatch(ids) {
-  const concurrency = $("refreshConcurrency").valueAsNumber
-  if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
-    throw new Error("并发数应为正整数")
-  }
-  try {
-    const {job} = await api("refreshbatch",{ids,concurrency})
-    if (!job) throw new Error("未能确认刷新任务，请刷新列表")
-    ++batchVersion
-    clearTimeout(batchTimer)
-    modal.close()
-    showBatch(job,true)
-  } catch (error) {
-    // Another tab may have started a batch, or the submission reply may have been lost.
-    readBatch()
-    throw error
-  }
-}
-$("refreshDetails").onclick = () => {
-  const view = $("refreshResults")
-  view.hidden = !view.hidden
-  $("refreshDetails").setAttribute("aria-expanded",String(!view.hidden))
-  $("refreshDetails").textContent = view.hidden ? "查看明细" : "收起明细"
-  drawRefreshResults()
-}
-$("dismissRefresh").onclick = async () => {
-  if (!batchJob || batchJob.running || dismissingJob === batchJob.id) return
-  const id = batchJob.id
-  ++batchVersion
-  dismissingJob = id
-  $("dismissRefresh").disabled = true
-  try {
-    const {job} = await api("dismissrefresh",{id})
-    if (batchJob?.id === id) {
-      dismissedJob = id
-      showBatch(job)
-    }
-  } catch (error) {
-    if (batchJob?.id === id) notify(error.message)
-    readBatch()
-  } finally {
-    if (dismissingJob === id) {
-      dismissingJob = null
-      $("dismissRefresh").disabled = false
-    }
-  }
-}
-$("stopRefresh").onclick = async () => {
-  if (!batchJob?.running || batchJob.stopping || stopping) return
-  ++batchVersion
-  clearTimeout(batchTimer)
-  stopping = $("stopRefresh").disabled = true
-  try {
-    const {job} = await api("stoprefresh",{id:batchJob.id})
-    stopping = false
-    showBatch(job)
-  } catch (error) {
-    stopping = $("stopRefresh").disabled = false
-    notify(error.message)
-    readBatch()
-  }
-}
-
 function editProxy(proxy) {
   if (proxy && !proxy.editable) return
   const revision = state.proxyRevision
@@ -849,10 +778,10 @@ function deleteProxies(items) {
     if (!reason) ids.push(p.id)
     return '<div class="line"><span>'+esc(p.name)+'<small>'+esc(p.url)+'</small></span>'+
       (reason ? '<span class="retain">保留 · '+esc(reason)+'</span>' : '<span class="remove">删除</span>')+'</div>'
-  }).join("")
+  })
   const title = ids.length ? "确认删除代理" : "所选代理仍在使用"
   const message = ids.length ? "删除后无法通过插件撤销，仍被引用的代理将保留。" : "请先解除以下引用。"
-  dialog(title,'<p>'+message+'</p><div class="preview" id="proxyRemoval">'+rows+'</div>', "删除 "+ids.length+" 项", !ids.length ? null : async () => {
+  dialog(title,'<p>'+message+'</p>'+pagedPreview(rows,"proxyRemoval"), "删除 "+ids.length+" 项", !ids.length ? null : async () => {
     const result = await api("deleteproxies",{revision,ids})
     for (const id of ids) proxySelection.delete(id)
     modal.close()
@@ -861,71 +790,38 @@ function deleteProxies(items) {
   })
 }
 
-// Send only the proxy fields. Exported proxy_key can contain credentials.
-async function upload(file) {
-  if (!file) return
-  if (file.size > 8*1024*1024) return notify("文件过大，请分批导出")
-  let data
-  try { data = JSON.parse(await file.text()) } catch { return notify("无法解析 JSON 文件") }
-  if (!Array.isArray(data?.proxies)) return notify("未找到 proxies 数组")
-  const proxies = data.proxies.map(p => {
-    const {name,protocol,host,port,username,password,status,expires_at,fallback_mode,backup_proxy_name,backup_proxy_id,expiry_warn_days} = p || {}
-    return {name,protocol,host,port,username,password,status,expires_at,fallback_mode,backup_proxy_name,backup_proxy_id,expiry_warn_days}
-  })
-  await preview({proxies,type:data.type,version:data.version})
-}
-async function preview(payload) {
-  const {rows,revision} = await api("preview",{payload})
-  const names = {add:"新增",rename:"更名",reuse:"复用",skip:"跳过",error:"冲突或错误"}
-  const summary = Object.entries(names).map(([k,v]) => v+" "+rows.filter(r => r.action===k).length).join(" · ")
-  const lines = rows.map(r => '<div class="line"><input aria-label="选择代理" type="checkbox" value="'+r.index+'" '+(["add","rename"].includes(r.action)?"checked":"disabled")+'>'+
-    '<div><input data-index="'+r.index+'" aria-label="导入名称" value="'+esc(r.name)+'"><small>'+esc(r.url)+'</small></div>'+
-    '<div>'+esc(names[r.action])+" · "+number(r.uses || 0)+" 个引用<small>"+esc(r.reason)+'</small></div></div>').join("")
-  dialog("导入 sub2api 代理",'<strong>'+summary+'</strong><div id="imports" class="preview">'+lines+'</div><p>仅导入代理连接信息。忽略账号及备用路由。修改名称后请重新预览。</p>',"确认导入",async () => {
-    if (dirty) return preview(payload)
-    const indices = [...$("imports").querySelectorAll("input:checked")].map(el => Number(el.value))
-    if (!indices.length) throw new Error("没有选中可导入的代理")
-    const result = await api("import",{payload,revision,indices})
-    modal.close()
-    notify("已更新 "+result.count+" 项代理")
-    reload()
-  })
-  let dirty = false
-  $("imports").oninput = event => {
-    const i = event.target.dataset.index
-    if (i===undefined) return
-    payload.proxies[i].name = event.target.value
-    dirty = true
-    $("commit").textContent = "重新预览"
-  }
-}
-
 $("metrics").onclick = event => {
   const button = event.target.closest("button")
-  if (!button) return
-  resetFilters()
-  metric = button.dataset.metric
-  overview()
-  draw(true)
+  if (button) resetFilters(button.dataset.metric)
 }
 $("accounts").onclick = () => navigate(false)
 $("proxies").onclick = () => navigate(true)
-$("reload").onclick = () => { reload(); poll(); readBatch() }
-$("clear").onclick = resetFilters
-$("query").oninput = () => { selected.clear(); proxySelection.clear(); draw(true) }
+$("reload").onclick = () => { reload(); readBatch() }
+$("clear").onclick = () => resetFilters()
+$("query").oninput = () => {
+  loading?.abort()
+  loading = null
+  clearTimeout(searchTimer)
+  clearSelection()
+  lockList(true)
+  page = 1
+  searchTimer = setTimeout(() => reload(true),200)
+}
 for (const id of ["status","proxy","plan","pool","size","period","sort"]) $(id).onchange = () => {
-  if (["status","proxy","plan","pool"].includes(id)) selected.clear()
+  if (id === "proxy" && $("proxy").selectedOptions[0]?.dataset.more) return filterProxy()
+  if (["status","proxy","plan","pool"].includes(id)) clearSelection()
   $("direction").disabled = !$("sort").value
-  draw(true)
+  page = 1
+  reload(true)
 }
 $("direction").onclick = () => {
   setDirection(!descending)
-  draw(true)
+  page = 1
+  reload(true)
 }
 for (const id of ["prev","next"]) $(id).onclick = () => {
-  page += id==="next" ? 1 : -1
-  draw()
-  document.querySelector(".scroll").scrollTop = 0
+  page = state.page + (id==="next" ? 1 : -1)
+  reload(true)
 }
 $("rows").onclick = event => {
   const button = event.target.closest("button")
@@ -939,11 +835,7 @@ $("rows").onclick = event => {
     if (!proxy) return
     return button.hasAttribute("data-edit-proxy") ? editProxy(proxy) : deleteProxies([proxy])
   }
-  if (button.dataset.proxy) {
-    navigate(false)
-    $("proxy").value = button.dataset.proxy
-    return draw(true)
-  }
+  if (button.dataset.proxy) return navigate(false,button.dataset.proxy)
   const id = button.closest("tr").dataset.id, action = button.dataset.action
   const account = state.accounts.find(a => a.id===id)
   if (!account) return
@@ -1051,28 +943,63 @@ $("check").onchange = () => {
   }
   draw()
 }
-$("all").onclick = () => { filtered.forEach(a => selected.add(a.id)); draw() }
+// Only explicit cross-page actions request more than the displayed page.
+// Stage compact records and verify the entire selection before using any IDs.
+let gathering = false
+async function gather(run = false) {
+  if (gathering || loading || searchTimer) return notify("正在读取列表，请稍后重试")
+  const original = state, params = listQuery(), view = params.get("view")
+  const key = proxyPage ? "proxyRevision" : "revision"
+  const rows = new Map()
+  gathering = true
+  lockList(true)
+  draw()
+  try {
+    params.set("projection","selection")
+    params.set("pageSize","1000")
+    for (let i = 1; ; i++) {
+      params.set("page",i)
+      const result = await api("state?"+params)
+      if (original !== state || loading || searchTimer) return
+      if (result[key] !== original[key] || result.total !== original.total || result.page !== i) throw new Error("筛选结果已变化，请刷新后重试")
+      for (const row of result[view]) rows.set(row.id,row)
+      if (i * result.pageSize >= result.total) break
+    }
+    if (rows.size !== original.total) throw new Error("排序已变化，请刷新后重试")
+    if (run) return runProbes([...rows.values()].filter(canProbe))
+    // Replace the previous subset in server order, dropping any stale matches.
+    selected.clear()
+    proxySelection.clear()
+    accountChoices.clear()
+    proxyChoices.clear()
+    for (const [id,row] of rows) {
+      if (proxyPage) { proxySelection.set(id,row.testKey); proxyChoices.set(id,row) }
+      else { selected.add(id); accountChoices.set(id,row) }
+    }
+  } catch (error) { notify(error.message) }
+  finally {
+    gathering = false
+    if (!loading && !searchTimer) lockList(false)
+    draw()
+  }
+}
+$("all").onclick = () => gather()
 $("cancel").onclick = () => { selected.clear(); draw() }
 $("batch").onclick = event => {
-  if (event.target.dataset.action) edit(event.target.dataset.action,state.accounts.filter(a => selected.has(a.id)))
+  if (event.target.dataset.action) edit(event.target.dataset.action,[...accountChoices.values()])
 }
 $("probeCheck").onchange = () => {
-  const ids = new Set([...$("rows").rows].map(r => r.dataset.proxyId))
-  for (const p of filtered) {
-    if (!ids.has(p.id)) continue
+  for (const p of state.proxies) {
     if ($("probeCheck").checked) proxySelection.set(p.id,p.testKey)
     else proxySelection.delete(p.id)
   }
   draw()
 }
-$("probeAll").onclick = () => {
-  for (const p of filtered) proxySelection.set(p.id,p.testKey)
-  draw()
-}
+$("probeAll").onclick = () => gather()
 $("probeClear").onclick = () => { proxySelection.clear(); draw() }
-$("probeRun").onclick = () => runProbes(probeTargets())
+$("probeRun").onclick = () => proxySelection.size ? runProbes([...proxyChoices.values()].filter(canProbe)) : gather(true)
 $("proxyAdd").onclick = () => editProxy()
-$("proxyDelete").onclick = () => deleteProxies(filtered.filter(p => proxySelection.has(p.id)))
+$("proxyDelete").onclick = () => deleteProxies([...proxyChoices.values()])
 $("probeStop").onclick = () => {
   probing?.controller.abort()
   drawProbeBar()
@@ -1097,23 +1024,21 @@ setInterval(() => {
   }
   lastTick = now
   if (now >= nextMetricExpiry) {
-    overview()
+    nextMetricExpiry = Infinity
     expired = true
   }
   // Clear expired readings once, without polling the vendor on each tick.
-  if (expired) draw()
+  if (expired) autoReload()
 },1000)
-setInterval(poll,3000)
+setInterval(() => poll(true),3000)
 setInterval(updateUsage,5000)
-setInterval(() => { if (!document.hidden && !modal.open) reload() },30000)
+setInterval(autoReload,30000)
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) clearTimeout(batchTimer)
   else {
     readBatch()
-    if (!modal.open) { reload(); poll() }
+    if (!modal.open) reload()
   }
 })
-navigate(false)
 $("rows").innerHTML = '<tr><td colspan="10" class="empty">正在读取数据…</td></tr>'
-reload()
-readBatch()
+document.addEventListener("DOMContentLoaded", () => { navigate(false); readBatch() })

@@ -3,8 +3,9 @@ import { constants as fs, open, rename, unlink } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 
 const writable = new Set(["providers.json", "settings.json"])
+const statusFiles = new Set(["quotas.json", "rests.json", "quota-misses.json", "limit-notices.json"])
 const readable = new Set([...writable, "logins.json", "plugin-auth.json", "plugins.json",
-  "quotas.json", "rests.json", "quota-misses.json", "limit-notices.json"])
+  ...statusFiles])
 const missing = "missing"
 const failure = (message, status = 503) => Object.assign(new Error(message), { status })
 const conflict = () => failure("配置已被修改或正在保存，请刷新后重试。", 409)
@@ -140,13 +141,23 @@ async function install(dir, file, old, next, api, dependencies) {
 
 export function createStore(directory) {
   if (!isAbsolute(directory)) throw unavailable()
+  // Only list readers opt into sharing immutable status objects. Always check
+  // current bytes, including same-size rewrites, before reusing a parsed file.
+  const snapshots = new Map()
   return {
-    async read(name, fallback = {}) {
+    async read(name, fallback = {}, shared = false) {
       if (!readable.has(name)) throw unavailable()
       try {
         const bytes = await contents(join(directory, name))
-        return { value: bytes === null ? fallback : decode(name, bytes), revision: hash(bytes) }
+        const revision = hash(bytes)
+        const reuse = shared && statusFiles.has(name) && bytes !== null
+        if (reuse && snapshots.get(name)?.revision === revision) return snapshots.get(name)
+        const result = { value: bytes === null ? fallback : decode(name, bytes), revision }
+        if (reuse) snapshots.set(name, result)
+        if (bytes === null) snapshots.delete(name)
+        return result
       } catch {
+        snapshots.delete(name)
         throw unavailable()
       }
     },

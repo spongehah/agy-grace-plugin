@@ -24,9 +24,9 @@ function add(bucket, row) {
 }
 
 // Once a call leaves the longest rolling window keep only the account totals.
-function archive(state, row) {
-  if (!state.history.has(row.user)) state.history.set(row.user, emptyBucket("all"))
-  add(state.history.get(row.user), row)
+function archive(account, row) {
+  account.history ??= emptyBucket("all")
+  add(account.history, row)
 }
 
 function tokens(value) {
@@ -51,52 +51,85 @@ function record(state, line, clears, now) {
   const name = row.providerAccount || (split < 0 ? "" : host.slice(split + 4))
   if (typeof name !== "string" || !name.trim()) return
   const user = name.trim().toLowerCase()
-  if (at <= now && at > (state.last.get(user) ?? -Infinity)) state.last.set(user, at)
+  let account = state.accounts.get(user)
+  if (!account) {
+    account = { last: -Infinity, recent: [], nextChange: Infinity }
+    state.accounts.set(user, account)
+  }
+  // Bound the recent history of busy accounts even if their page stays hidden.
+  if (now >= account.nextChange) advance(account, now)
+  account.buckets = undefined
+  if (at <= now) account.last = Math.max(account.last, at)
 
   // A failed attempt handed to a fallback can still incur token charges.
   const canceled = row.status === 499 && (row.err_type === "agent_canceled" || row.err === "the agent canceled the request")
   const failed = row.status >= 400 || !!row.err
   const entry = {
-    user, at, calls: row.handed_on ? 0 : 1,
+    at, calls: row.handed_on ? 0 : 1,
     success: !row.handed_on && !failed ? 1 : 0,
     errors: !row.handed_on && failed && !canceled ? 1 : 0,
     input: tokens(row.in), output: tokens(row.out), cacheRead: tokens(row.cache_read),
   }
-  if (at < now - retention) archive(state, entry)
-  else state.recent.push(entry)
+  if (at < now - retention) archive(account, entry)
+  else {
+    account.recent.push(entry)
+    account.nextChange = Math.min(account.nextChange, at > now ? at : at + retention + 1)
+  }
 }
 
-function summarize(state, now) {
-  const result = new Map()
-  // With no writes, a new snapshot is needed only when a window boundary passes.
-  let nextChange = Infinity
-  state.recent = state.recent.filter(row => {
-    const { user, at } = row
-    if (at <= now && at > (state.last.get(user) ?? -Infinity)) state.last.set(user, at)
-    if (at >= now - retention) return true
-    archive(state, row)
-    return false
+// The reader can switch from sorting a large set to displaying a single page.
+// Keep each user's index current independently, including time spent off page.
+function advance(account, now) {
+  account.buckets = undefined
+  account.nextChange = Infinity
+  account.recent = account.recent.filter(row => {
+    if (row.at <= now) account.last = Math.max(account.last, row.at)
+    if (row.at < now - retention) {
+      archive(account, row)
+      return false
+    }
+    account.nextChange = Math.min(account.nextChange, row.at > now ? row.at : row.at + retention + 1)
+    return true
   })
-  for (const [user, last] of state.last) {
-    const usage = emptyUsage()
-    if (state.history.has(user)) add(usage.at(-1), state.history.get(user))
-    result.set(user, { lastUsed: new Date(last).toISOString(), usage })
-  }
-  for (const row of state.recent) {
-    if (row.at > now) {
-      nextChange = Math.min(nextChange, row.at)
-      continue
+}
+
+// Compute only missing periods, in one pass over this account's recent calls.
+function windows(account, now, requested) {
+  if (!requested.length) return []
+  const buckets = account.buckets ??= new Map()
+  const missing = requested.filter(hours => !buckets.has(hours)).map(emptyBucket)
+  if (missing.length) {
+    for (const bucket of missing) {
+      if (bucket.hours === "all" && account.history) add(bucket, account.history)
+      buckets.set(bucket.hours, bucket)
     }
-    for (const bucket of result.get(row.user).usage) {
-      if (bucket.hours !== "all") {
-        const end = row.at + bucket.hours * hour
-        if (end < now) continue
-        nextChange = Math.min(nextChange, end + 1)
+    for (const row of account.recent) {
+      if (row.at > now) continue
+      for (const bucket of missing) {
+        if (bucket.hours !== "all") {
+          const end = row.at + bucket.hours * hour
+          if (end < now) continue
+          account.nextChange = Math.min(account.nextChange, end + 1)
+        }
+        add(bucket, row)
       }
-      add(bucket, row)
     }
   }
-  state.nextChange = nextChange
+  return requested.map(hours => buckets.get(hours))
+}
+
+function summarize(state, now, scope) {
+  const result = new Map()
+  let requested = periods
+  if (scope?.sort === "last") requested = []
+  else if (scope?.sort) requested = periods.filter(hours => String(hours) === String(scope.period ?? 24))
+  for (const user of scope?.keys ?? state.accounts.keys()) {
+    const account = state.accounts.get(user)
+    if (!account) continue
+    if (now >= account.nextChange) advance(account, now)
+    if (!Number.isFinite(account.last)) continue
+    result.set(user, { lastUsed: new Date(account.last).toISOString(), usage: windows(account, now, requested) })
+  }
   return result
 }
 
@@ -138,7 +171,7 @@ export function createUsageReader(directory) {
   let state
   let previous = Promise.resolve()
 
-  async function read(id, settings, now) {
+  async function read(id, settings, now, scope) {
     const clears = (settings?.usageCleared ?? []).filter(mark => mark && (mark.provider === id && mark.model || !mark.provider && !mark.model))
     const filter = JSON.stringify(clears)
     let file
@@ -149,13 +182,12 @@ export function createUsageReader(directory) {
           state.dev !== dev || state.ino !== ino || size < state.size ||
           (size === state.size && mtimeMs !== state.mtimeMs) ||
           (size > state.size && await checkpoint(file, state.offset) !== state.checkpoint)) {
-        state = { id, filter, dev, ino, offset: 0, last: new Map(), history: new Map(), recent: [] }
+        state = { id, filter, dev, ino, offset: 0, accounts: new Map() }
       }
       const changed = state.size !== size
       if (changed) await appendRows(file, state, size, clears, now)
       Object.assign(state, { size, mtimeMs, now })
-      if (changed || now >= state.nextChange) state.summary = summarize(state, now)
-      return state.summary
+      return summarize(state, now, scope)
     } catch (error) {
       state = undefined
       if (error.code === "ENOENT") return new Map()
@@ -166,8 +198,8 @@ export function createUsageReader(directory) {
   }
 
   // Concurrent page refreshes must not consume the same bytes twice.
-  return (id, settings, now = Date.now()) => {
-    const result = previous.then(() => read(id, settings, now))
+  return (id, settings, now = Date.now(), scope) => {
+    const result = previous.then(() => read(id, settings, now, scope))
     previous = result.catch(() => {})
     return result
   }

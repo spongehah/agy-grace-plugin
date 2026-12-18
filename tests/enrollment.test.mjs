@@ -79,7 +79,7 @@ linux("bind only confirmed new users to the selected saved ID, preserving other 
   assert.deepEqual(saved.providers[0], custom)
   assert.deepEqual(saved.providers.find(p => p.id === "agy-cli-plugin").accountProxies, { [key]: "@tokyo" })
   const { data: users } = await enrollment.accounts()
-  const proxies = await enrollment.proxies()
+  const { data: proxies } = await enrollment.proxies()
   assert.ok(Array.isArray(users) && users.length === 2)
   assert.ok(Array.isArray(proxies) && proxies.length > 0)
   redacted([users, proxies, [...result]])

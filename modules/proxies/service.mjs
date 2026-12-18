@@ -1,5 +1,6 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import { problem } from '../../core/gateway.mjs'
+import { pageOf } from '../accounts/list.mjs'
 import { testProxy } from './probe.mjs'
 
 // Never expose a saved login, SSH key, query string or the imported proxy_key.
@@ -20,7 +21,7 @@ function address(raw) {
   }
 }
 
-function savedProxies(settings) {
+export function savedProxies(settings) {
   const saved = settings.proxies === undefined ? [] : settings.proxies
   if (!Array.isArray(saved) || saved.some(p => !p?.id || typeof p.id !== 'string' || typeof p.name !== 'string') ||
       new Set(saved.map(p => p.id)).size !== saved.length) {
@@ -29,11 +30,12 @@ function savedProxies(settings) {
   return saved
 }
 
-function accountUses(providers) {
+function accountUses(providers, wanted) {
   const uses = new Map()
   for (const p of providers.providers ?? []) {
     for (const ref of Object.values(p.accountProxies ?? {})) {
       const id = ref.trim()
+      if (wanted && !wanted.has(id.slice(1))) continue
       uses.set(id, (uses.get(id) ?? 0) + 1)
     }
   }
@@ -41,11 +43,12 @@ function accountUses(providers) {
 }
 
 // Match Magpie's native delete guard, including choices outside agy-cli.
-function references(settings, providers, saved, uses) {
+function references(settings, providers, saved, uses, wanted) {
   const refs = new Map()
   function add(value, label) {
     if (!value?.trim().startsWith('@')) return
     const id = value.trim().slice(1)
+    if (wanted && !wanted.has(id)) return
     if (!refs.has(id)) refs.set(id, new Set())
     refs.get(id).add(label)
   }
@@ -74,22 +77,57 @@ function testKey(proxy, byID) {
   return createHmac('sha256', signingKey).update(JSON.stringify([proxy, members])).digest('hex')
 }
 
-export function listProxies(settings, providers) {
-  const uses = accountUses(providers)
+export function proxyLabel(p) {
+  return { id: p.id, name: p.name, url: p.members?.length ? '代理组' : address(p.url)?.url ?? '' }
+}
+
+// Match against the same sanitized address the UI displays, never credentials.
+function matchingProxies(saved, query) {
+  const q = (query.q ?? '').trim().toLowerCase()
+  if (!q) return saved
+  return saved.filter(p => p.name.toLowerCase().includes(q) ||
+    (p.name + ' ' + proxyLabel(p).url).toLowerCase().includes(q))
+}
+
+export function proxyOptionsPage(settings, query = {}) {
+  const { items, ...meta } = pageOf(matchingProxies(savedProxies(settings), query), query)
+  return { ...meta, proxies: items.map(proxyLabel) }
+}
+
+// A visible group needs its off-page members for its fingerprint. A visible
+// member also needs the names of off-page groups that prevent its removal.
+function details(settings, providers, saved, items, selection, accountCounts) {
+  if (!items.length) return []
+  const wanted = new Set(items.map(p => p.id))
+  const uses = accountUses(providers, wanted)
+  const refs = references(settings, providers, saved, uses, wanted)
+  const byID = items.some(p => p.members?.length) ? new Map(saved.map(p => [p.id, p])) : null
+  return items.map(p => {
+    const row = { ...proxyLabel(p), uses: uses.get('@' + p.id) ?? 0,
+      blockedBy: Array.from(refs.get(p.id) ?? []), testKey: testKey(p, byID) }
+    if (selection) return row
+    if (accountCounts) row.accountCount = accountCounts.get(p.name) ?? 0
+    return { ...row, hasUser: !!p.user, hasPass: !!p.pass, editable: editable(p) }
+  })
+}
+
+export function proxyPage(settings, providers, query = {}, accountCounts = new Map()) {
   const saved = savedProxies(settings)
-  const refs = references(settings, providers, saved, uses)
-  const byID = new Map(saved.map(p => [p.id, p]))
-  return saved.map(p => ({
-    id: p.id,
-    name: p.name,
-    url: p.members?.length ? '代理组' : address(p.url)?.url ?? '',
-    uses: uses.get('@' + p.id) ?? 0,
-    blockedBy: Array.from(refs.get(p.id) ?? []),
-    hasUser: !!p.user,
-    hasPass: !!p.pass,
-    editable: editable(p),
-    testKey: testKey(p, byID),
-  }))
+  const matches = matchingProxies(saved, query)
+  const { items, ...meta } = pageOf(matches, query)
+  const selection = query.projection === 'selection'
+  const proxies = details(settings, providers, saved, items, selection, accountCounts)
+  if (selection) return { ...meta, proxies }
+  let probeCount = 0
+  for (const p of matches) {
+    if (p.members?.length || !/^\s*ssh:/i.test(p.url)) probeCount++
+  }
+  return { ...meta, proxies, accounts: [], probeCount }
+}
+
+export function listProxies(settings, providers) {
+  const saved = savedProxies(settings)
+  return details(settings, providers, saved, saved)
 }
 
 function newID(ids) {
@@ -290,14 +328,13 @@ function identity(url, user, pass) {
   return JSON.stringify([url, (user ?? '').trim(), (pass ?? '').trim()])
 }
 
-function importPlan(settings, providers, payload) {
+function importPlan(settings, payload) {
   if (!Array.isArray(payload?.proxies) ||
       ![undefined, '', 'sub2api-data', 'sub2api-bundle'].includes(payload.type) ||
       ![undefined, 0, 1].includes(payload.version)) {
     throw new Error('请选择 sub2api 导出的代理 JSON 文件')
   }
   const saved = savedProxies(settings)
-  const uses = accountUses(providers)
   const names = new Set(saved.map(p => p.name.trim().toLowerCase()))
   const existing = new Map()
   const endpoints = new Set()
@@ -312,7 +349,7 @@ function importPlan(settings, providers, payload) {
   // A later valid row supersedes an earlier one for the same connection.
   const latest = new Map()
   const rows = payload.proxies.map((item, index) => {
-    const row = { index, name: '', url: '', action: 'error', reason: '', uses: 0 }
+    const row = { index, name: '', url: '', action: 'error' }
     row.reason = parseRow(item, row)
     if (row.reason) return row
     const key = identity(row.url, item.username, item.password)
@@ -330,7 +367,7 @@ function importPlan(settings, providers, payload) {
       continue
     }
     const name = row.name.toLowerCase()
-    if (proxy) row.uses = uses.get('@' + proxy.id) ?? 0
+    if (proxy) matches.set(row.index, proxy.id)
     // Reserve old names too so every subset of selectable rows is valid.
     if (names.has(name) && proxy?.name.trim().toLowerCase() !== name) {
       row.reason = '代理名已被占用，请修改名称后重新预览'
@@ -343,27 +380,48 @@ function importPlan(settings, providers, payload) {
       if (endpoints.has(endpoint)) row.reason = '相同主机和端口，协议或凭据不同，另建代理'
       endpoints.add(endpoint)
     }
-    else {
-      matches.set(row.index, proxy.id)
-      row.action = row.name === proxy.name ? 'reuse' : 'rename'
-      if (row.action === 'rename') row.reason = '原名称 ' + proxy.name
-    }
+    else row.action = row.name === proxy.name ? 'reuse' : 'rename'
   }
   return { rows, matches }
 }
 
+// Cache the redacted decisions, never raw rows, address credentials or identity keys.
+export function previewIndex(settings, providers, payload) {
+  const { rows, matches } = importPlan(settings, payload)
+  const counts = { add: 0, rename: 0, reuse: 0, skip: 0, error: 0 }
+  for (const row of rows) counts[row.action]++
+  const previousNames = new Map(), uses = new Map()
+  if (matches.size) {
+    const wanted = new Set(matches.values())
+    for (const [ref, count] of accountUses(providers, wanted)) {
+      if (ref.startsWith('@')) uses.set(ref.slice(1), count)
+    }
+    for (const proxy of settings.proxies) if (wanted.has(proxy.id)) previousNames.set(proxy.id, proxy.name)
+  }
+  return { rows, matches, counts, previousNames, uses }
+}
+
+export function previewRows({ matches, previousNames, uses }, items) {
+  return items.map(row => {
+    const id = matches.get(row.index)
+    const reason = row.action === 'rename' ? '原名称 ' + previousNames.get(id) : row.reason
+    return { ...row, uses: uses.get(id) ?? 0, reason }
+  })
+}
+
 export function previewImport(settings, providers, payload) {
-  return { rows: importPlan(settings, providers, payload).rows }
+  const index = previewIndex(settings, providers, payload)
+  return { rows: previewRows(index, index.rows) }
 }
 
 export function applyImport(settings, providers, payload, indices) {
-  return applyPlan(settings, payload, indices, importPlan(settings, providers, payload))
+  return applyPlan(settings, payload, indices, importPlan(settings, payload))
 }
 
 // Preview a single connection without allocating an ID or writing settings.
 export function planOne(settings, providers, proxy) {
   const payload = { proxies: [proxy] }
-  const plan = importPlan(settings, providers, payload)
+  const plan = importPlan(settings, payload)
   const row = plan.rows[0]
   if (row.action === 'error' || row.action === 'skip') throw problem(row.reason)
   return { action: row.action, id: plan.matches.get(0) ?? null, url: row.url }
@@ -371,7 +429,7 @@ export function planOne(settings, providers, proxy) {
 
 export function importOne(settings, providers, proxy) {
   const payload = { proxies: [proxy] }
-  const plan = importPlan(settings, providers, payload)
+  const plan = importPlan(settings, payload)
   const { count } = applyPlan(settings, payload, [0], plan)
   const id = plan.matches.get(0)
   const saved = settings.proxies.find(p => p.id === id)

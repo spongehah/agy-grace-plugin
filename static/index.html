@@ -6,6 +6,8 @@
   <title>agy grace plugin</title>
   <link rel="stylesheet" href="app.css">
   <script defer src="app.js"></script>
+  <script defer src="refresh-batch.js"></script>
+  <script defer src="import-preview.js"></script>
   <script defer src="account-test.js"></script>
   <script defer src="port.js"></script>
   <script defer src="settings.js"></script>
@@ -73,11 +75,21 @@
           <progress id="refreshProgress" aria-label="额度刷新进度"></progress>
           <span id="refreshSummary" role="status"></span>
           <span class="spacer"></span>
-          <button id="refreshDetails" aria-controls="refreshResults" aria-expanded="false">查看明细</button>
+          <button id="refreshDetails" aria-controls="refreshResults refreshPager" aria-expanded="false">查看明细</button>
           <button id="stopRefresh" class="danger">停止后续刷新</button>
           <button id="dismissRefresh" hidden>关闭</button>
         </div>
         <div id="refreshResults" hidden></div>
+        <div id="refreshPager" class="bar" hidden>
+          <span id="refreshCount" class="muted"></span>
+          <span class="spacer"></span>
+          <select id="refreshSize" aria-label="刷新明细每页条数">
+            <option value="20">20 条 / 页</option><option value="50">50 条 / 页</option><option value="100">100 条 / 页</option>
+          </select>
+          <button id="refreshPrev" aria-label="刷新明细上一页">上一页</button>
+          <span id="refreshPage" aria-live="polite"></span>
+          <button id="refreshNext" aria-label="刷新明细下一页">下一页</button>
+        </div>
       </section>
       <div id="probeBar" class="bar" hidden>
         <button id="probeAll">全选筛选结果</button>

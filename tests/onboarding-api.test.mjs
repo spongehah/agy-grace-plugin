@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createExternalAPI } from "../core/external-api.mjs"
+import { createEnrollment } from "../modules/onboarding/enrollment.mjs"
 import { handler } from "../server.mjs"
 
 const config = {
@@ -48,7 +49,7 @@ const fixture = run => async () => {
       async withPins(provider, items) { return items.map(item => ({ ...item, pin: null })) },
       async identities() { return [account] },
       async accounts() { calls.reads++; return { data: [account], total: 1, page: 1, pageSize: 100 } },
-      async proxies() { calls.reads++; return [proxy] },
+      async proxies() { calls.reads++; return { data: [proxy], total: 1, page: 1, pageSize: 100 } },
       async prepare(id) {
         assert.equal(id, choice.proxy_id)
         return { provider: "agy-cli", choice: "@px1", proxyId: id, before: new Map() }
@@ -110,6 +111,95 @@ test("onboarding starts disabled, accepts only its own bearer and refuses browse
   redacted(await api.configure({ enabled: false }))
   assert.equal((await request("proxies")).status, 401)
   assert.equal(calls.reads, 2)
+}))
+
+test("proxy pages retain saved order, default to 100 and clamp at 1000", fixture(async ({ api, enrollment, ok }) => {
+  await api.configure(config)
+  const rows = Array.from({ length: 1003 }, (_, i) => ({ id: "px" + i, name: "Proxy " + i }))
+  enrollment.proxies = createEnrollment(null, async () => ({ settings: { proxies: rows } })).proxies
+  assert.deepEqual(await ok("proxies"), { data: rows.slice(0, 100), total: 1003, page: 1, pageSize: 100 })
+  assert.deepEqual(await ok("proxies?pageSize=1001&page=2"), { data: rows.slice(1000), total: 1003, page: 2, pageSize: 1000 })
+  assert.deepEqual(await ok("proxies?page=12"), { data: [], total: 1003, page: 12, pageSize: 100 })
+}))
+
+test("external proxy queries only project the selected page from a thousand saved proxies", fixture(async ({ api, enrollment, ok }) => {
+  await api.configure(config)
+  const reads = new Map()
+  const proxies = Array.from({ length: 1000 }, (_, i) => ({
+    id: "px" + i,
+    get name() {
+      reads.set(i, (reads.get(i) ?? 0) + 1)
+      return "Proxy " + i
+    },
+    get url() { throw new Error("private-url") },
+  }))
+  enrollment.proxies = createEnrollment(null, async () => ({ settings: { proxies } })).proxies
+  const result = await ok("proxies?page=500&pageSize=2")
+  assert.deepEqual(result.data.map(p => p.id), ["px998", "px999"])
+  // Validation may inspect each name once. No off-page name needs a second read.
+  assert.ok([...reads].every(([i, n]) => i >= 998 || n <= 1))
+}))
+
+test("external account details and gateway pins are resolved only for selected rows", fixture(async ({ api, enrollment, ok }) => {
+  await api.configure(config)
+  const touched = new Set(), pins = new Set(), lookups = []
+  const rows = Array.from({ length: 1000 }, (_, i) => ({
+    id: "a" + i, user: i + "@x", key: i + "@x", on: true,
+    get plan() { touched.add(i); return "Pro" },
+  }))
+  const provider = { id: "agy-cli", accountProxies: {} }
+  const quotas = {}, accountRests = {}
+  const records = rows.map(({ user }, i) => {
+    Object.defineProperty(provider.accountProxies, user, { get() { touched.add(i); return "@px" + i } })
+    Object.defineProperty(quotas, "agy-cli/" + user, { get() { touched.add(i); return null } })
+    Object.defineProperty(accountRests, user, { get() { touched.add(i); return [] } })
+    return { provider: provider.id, kind: "account", user, id: "g" + i,
+      get pin() { pins.add(i); return "agy-cli/g" + i } }
+  })
+  const gateway = {
+    accounts: async (...args) => { lookups.push(args); return records },
+    live: async () => ({ accountRests }),
+  }
+  const store = { read: async () => ({ value: quotas }) }
+  const snapshot = async () => ({ rows, provider, settings: {} })
+  enrollment.accounts = createEnrollment(snapshot, null, null, null, gateway, store).accounts
+  for (const [query, indices] of [["page=500&pageSize=2", [998, 999]], ["account_id=a850", [850]],
+    ["user=777%40x", [777]], ["pin=agy-cli%2Fg555", [555]]]) {
+    touched.clear()
+    pins.clear()
+    const result = await ok("accounts?" + query)
+    assert.deepEqual(result.data.map(r => r.pin), indices.map(i => "agy-cli/g" + i))
+    assert.deepEqual([...pins], indices)
+    assert.deepEqual([...touched], indices)
+    assert.deepEqual(lookups.splice(0), [["agy-cli", false]])
+  }
+  // An off-page duplicate owner or a second ID for the requested login still invalidates the pin.
+  records.push({ ...records[0], user: rows[999].user })
+  assert.equal((await ok("accounts?pageSize=1")).data[0].pin, null)
+  assert.equal((await ok("accounts?pin=agy-cli%2Fg999")).total, 0)
+}))
+
+test("proxy filters run before slicing and expose only IDs and names", fixture(async ({ api, enrollment, ok }) => {
+  await api.configure(config)
+  const rows = [proxy, { id: "px2", name: "Osaka" }, { id: "px3", name: "West TOKYO + 大阪" }]
+  const proxies = rows.map(row => ({ ...row, url: "http://private-proxy.test", user: "private-user", pass: "private-pass" }))
+  enrollment.proxies = createEnrollment(null, async () => ({ settings: { proxies }, providers: {} })).proxies
+  assert.deepEqual(await ok("proxies?q=%20okYo%20&page=2&pageSize=1"), { data: [rows[2]], total: 2, page: 2, pageSize: 1 })
+  assert.deepEqual((await ok("proxies?q=%2B")).data, [rows[2]])
+  assert.deepEqual((await ok("proxies?proxy_id=px1")).data, [proxy])
+  for (const query of ["proxy_id=PX1", "proxy_id=px", "q=private-proxy", "q=px1"]) {
+    assert.deepEqual(await ok("proxies?" + query), { data: [], total: 0, page: 1, pageSize: 100 })
+  }
+}))
+
+test("invalid pagination and cross-list filters fail before reading the catalog", fixture(async ({ api, request, calls }) => {
+  await api.configure(config)
+  for (const query of ["q=", "proxy_id=%20", "q=a&q=b", "q=a&proxy_id=px1", "page=0", "pageSize=-1",
+    "pageSize=1.5", "page=1&page=2", "user=a", "account_id=a", "pin=a", "unknown=private-query"]) {
+    assert.equal((await request("proxies?" + query)).status, 400, query)
+  }
+  for (const query of ["q=tokyo", "proxy_id=px1"]) assert.equal((await request("accounts?" + query)).status, 400)
+  assert.equal(calls.reads, 0)
 }))
 
 test("page credentials cannot call the external routes and the API key cannot configure them", fixture(async ({ api }) => {

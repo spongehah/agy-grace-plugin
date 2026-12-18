@@ -160,22 +160,37 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
     },
     // Most log entries have no price. Use Magpie's effective price including
     // its cache, model and provider rates, and discard unrelated usage data.
-    async costs(id, hours) {
+    async costs(id, hours, lazy = false) {
       if (!periods.includes(hours)) throw problem("不支持的用量窗口")
       const period = hours === "all" ? "all" : "last:" + hours + "h"
       const summary = await call("usage?period=" + period)
       if (!Array.isArray(summary?.accounts)) throw problem("网关金额暂不可用", 502)
-      const totals = new Map()
+      // Magpie returns the full period. Index matching rows once so page changes
+      // share the response but only requested accounts incur aggregation work.
+      const groups = new Map()
       for (const row of summary.accounts) {
         if (row?.provider !== id || typeof row.account !== "string") continue
         const user = row.account.trim().toLowerCase()
-        if (!user || !Number.isFinite(row.cost) || row.cost < 0 ||
-            !Number.isSafeInteger(row.unpriced) || row.unpriced < 0) continue
-        const sum = totals.get(user) ?? { cost: 0, unpriced: 0 }
-        sum.cost += row.cost
-        sum.unpriced += row.unpriced
-        totals.set(user, sum)
+        if (!user) continue
+        if (!groups.has(user)) groups.set(user, [])
+        groups.get(user).push(row)
       }
+      const totals = new Map()
+      function get(user) {
+        if (!groups.has(user)) return totals.get(user)
+        let sum
+        for (const { cost, unpriced } of groups.get(user)) {
+          if (!Number.isFinite(cost) || cost < 0 || !Number.isSafeInteger(unpriced) || unpriced < 0) continue
+          sum ??= { cost: 0, unpriced: 0 }
+          sum.cost += cost
+          sum.unpriced += unpriced
+        }
+        groups.delete(user)
+        if (sum) totals.set(user, sum)
+        return sum
+      }
+      if (lazy) return { get }
+      for (const key of groups.keys()) get(key)
       return totals
     },
     async lanes() {

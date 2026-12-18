@@ -21,7 +21,7 @@ async function fixture(t, settings, providers = []) {
   const store = createStore(dir)
   const manager = createManager(store, { live: async () => null }, dir)
   async function state() {
-    const snapshot = await manager.state()
+    const snapshot = await manager.state({ view: "proxies" })
     assert.doesNotMatch(JSON.stringify(snapshot), /hidden-/)
     assert.ok(snapshot.proxyRevision)
     return snapshot

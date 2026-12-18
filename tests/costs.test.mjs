@@ -4,6 +4,19 @@ import { createGateway } from "../core/gateway.mjs"
 
 const provider = "agy-cli-plugin"
 
+test("shared cost index only aggregates requested account keys", async () => {
+  const seen = []
+  const accounts = Array.from({ length: 1000 }, (_, i) => ({
+    provider, account: "user" + i, get cost() { seen.push(i); return i }, unpriced: 0,
+  }))
+  const gateway = createGateway({ request: async () => ({ ok: true, json: async () => ({ accounts }) }) })
+  const index = await gateway.costs(provider, 24, true)
+  assert.deepEqual(seen, [])
+  for (let i = 20; i < 40; i++) assert.equal(index.get("user" + i).cost, i)
+  assert.equal(index.get("user20").cost, 20)
+  assert.deepEqual(seen, Array.from({ length: 20 }, (_, i) => 20 + i))
+})
+
 test("costs requests rolling and all-time periods and exposes only that provider's account totals", async () => {
   const calls = []
   const gateway = createGateway({

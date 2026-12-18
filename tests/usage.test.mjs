@@ -124,3 +124,43 @@ test("replacement, truncate, rewrite beyond the old cursor and deletion reset ca
   await rm(path)
   assert.equal((await read(id, {}, now)).size, 0)
 })
+
+test("usage sorting over 1000 accounts and concurrent 20-row pages request different detail levels", async t => {
+  const { path, read } = await fixture(t)
+  const keys = Array.from({ length: 1000 }, (_, i) => "account-" + i)
+  await writeFile(path, keys.map((providerAccount, i) => line(800, { providerAccount }) +
+    line(3, { providerAccount, in: i }) + line(12, { providerAccount, status: 429 })).join(""))
+  const page = keys.slice(400, 420)
+  const [ordered, details, latest] = await Promise.all([
+    read(id, {}, now, { keys, sort: "tokens", period: 5 }),
+    read(id, {}, now, { keys: page }),
+    read(id, {}, now, { keys: keys.slice(-20), sort: "last" }),
+  ])
+  assert.equal(ordered.size, 1000)
+  assert.ok([...ordered.values()].every(row => row.usage.length === 1 && row.usage[0].hours === 5))
+  assert.equal(ordered.get("account-999").usage[0].input, 999)
+  assert.deepEqual([...details.keys()], page)
+  assert.deepEqual(details.get("account-400").usage.map(row => row.calls), [1, 2, 2, 2, 3])
+  assert.equal(latest.size, 20)
+  assert.deepEqual(latest.get("account-999"), { lastUsed: time(3), usage: [] })
+  assert.equal((await read(id, {}, now, { keys: [] })).size, 0)
+  const costs = await read(id, {}, now, { keys: page, sort: "cost", period: "all" })
+  assert.deepEqual(costs.get(page[0]).usage, [details.get(page[0]).usage.at(-1)])
+})
+
+test("hidden users retain appends, expiry, future timestamps and clears across scopes", async t => {
+  const { path, read } = await fixture(t)
+  const keys = ["b"]
+  const hidden = { keys: ["a@example.com"] }
+  await writeFile(path, line(5, { providerAccount: "B" }) + line(-1, { providerAccount: "B" }))
+  const original = await read(id, {}, now, { keys, sort: "calls", period: 5 })
+  assert.equal(original.get("b").usage[0].calls, 1)
+  await appendFile(path, line(10, { providerAccount: "b" }) + line(730, { providerAccount: "b" }))
+  assert.equal((await read(id, {}, now + hour, hidden)).size, 0)
+  assert.equal((await read(id, {}, now + hour, { keys, sort: "last" })).get("b").lastUsed, time(-1))
+  const counts = async (at, settings) => (await read(id, settings, at, { keys })).get("b").usage.map(b => b.calls)
+  assert.deepEqual(await counts(now + hour), [1, 3, 3, 3, 4])
+  assert.deepEqual(await counts(now + 721 * hour), [0, 0, 0, 1, 4])
+  assert.deepEqual(await counts(now + 722 * hour, { usageCleared: [{ at: now }] }), [0, 0, 0, 0, 1])
+  assert.equal(original.get("b").usage[0].calls, 1)
+})

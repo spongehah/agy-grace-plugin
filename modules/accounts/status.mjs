@@ -4,51 +4,41 @@ const restLabels = new Map([
   ["quota", "配额耗尽"], ["verify", "需验证"], ["auth", "认证失败"], ["restricted", "账号受限"],
 ])
 
-function iso(value) {
+function epoch(value) {
   const ms = Date.parse(text(value))
-  return ms > 0 ? new Date(ms).toISOString() : null
+  return ms > 0 ? ms : null
 }
+const timestamp = ms => ms ? new Date(ms).toISOString() : null
+const iso = value => timestamp(epoch(value))
 
-// quotas.json keeps routing metadata parallel to windows. Its durations are Go nanoseconds.
-function quotaWindows(entry, now, includeModels = false) {
+// Visit the same readings for list filters, row details and the external API.
+// quotas.json keeps routing metadata parallel to windows.
+function visitWindows(entry, now, visit) {
   const rows = list(entry?.quota?.windows)
   const spans = list(entry?.spans)
   const pools = new Set()
-  for (const [i, row] of rows.entries()) {
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
     if (row?.pool && (row.aside || spans[i]?.aside)) pools.add(row.pool)
   }
 
-  const windows = []
-  for (const [i, row] of rows.entries()) {
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
     if (!row || typeof row !== "object") continue
     const meta = spans[i]
     // Model entries copy the tightest shared pool window. Keep each pool's own readings.
     if (pools.has(row.pool) && !row.aside && !meta?.aside) continue
-    const model = text(meta?.model) || text(row.model)
-    const resetsAt = iso(row.resetsAt)
-    const stale = Boolean(row.notReadSince || (row.resetsAt && !(Date.parse(resetsAt) > now)))
+    const reset = epoch(row.resetsAt)
+    const stale = Boolean(row.notReadSince || (row.resetsAt && !(reset > now)))
     const known = !stale && !row.text && row.display !== "Limits not available" &&
       Number.isFinite(row.used) && row.used >= 0 && row.used <= 100
-    const models = includeModels && list(meta?.models).map(text).filter(Boolean)
-    windows.push({
-      pool: text(row.pool), name: text(row.name), used: known ? row.used : null,
-      span: Number.isFinite(meta?.span) && meta.span > 0 ? meta.span / 1e9 : null,
-      resetsAt, stale,
-      ...(!known && { display: stale ? "待更新" : "暂无读数" }),
-      ...(model && { model }),
-      ...(includeModels && { models: !models.length && model ? [model] : models }),
-    })
+    visit(row, meta, text(row.pool), known ? row.used : null, reset, stale)
   }
-  return windows
 }
 
-// Keep diagnostics categorical. Raw messages may contain verification links or proxy credentials.
-function failureTag(why, fallback) {
-  if (/disabled in this account for violation of Terms of Service|Google has disabled this account's access to Antigravity/i.test(why)) {
-    return { label: "Google 已停用", googleDisabled: true }
-  }
-  return { label: quotaFailure(why) || fallback }
-}
+const windowModel = (row, meta) => text(meta?.model) || text(row.model)
+// Go records durations in nanoseconds.
+const windowSpan = meta => Number.isFinite(meta?.span) && meta.span > 0 ? meta.span / 1e9 : null
 
 function quotaFailure(why) {
   if (/#3501|valid license of this product/i.test(why)) return "无有效许可"
@@ -57,32 +47,6 @@ function quotaFailure(why) {
   if (/sign in again|sign-in (?:has expired|no longer works)|invalid_grant/i.test(why)) return "需重新登录"
   if (/network|proxy|timed? ?out|deadline exceeded/i.test(why)) return "配额读取网络异常"
   if (/not eligible|eligibility check failed|unsupported (?:country|region)/i.test(why)) return "资格检查未通过"
-}
-
-function restTag(rest, now) {
-  const until = iso(rest?.until)
-  const model = text(rest?.model)
-  const scope = { ...(model && { model }), ...(until && { until }) }
-  const rate = rest?.why === "rate" || rest?.rate
-  if (rest?.notice) {
-    // Magpie retains a notice without a vendor deadline for up to 35 days.
-    if (until ? Date.parse(until) <= now : !(Date.parse(rest.at) > now - 35 * 86400000)) return
-    if (!rate && rest.why !== "quota") return
-    return { label: rate ? "曾限流" : "曾耗尽配额", tone: "info", detail: "历史通知，当前冷却状态以网关为准",
-      ...(!rate && until && { timing: "notice" }), ...scope }
-  }
-  if (!(Date.parse(until) > now)) return
-  // Only live rests carry a cooldown category. A notice or a full quota
-  // window may have a deadline without blocking any gateway request.
-  scope.cooldown = rate ? "rate" : rest.why === "quota" ? "quota" : "other"
-  if (rest.why === "restricted" && rest.by === "disabled" && rest.vendor === "Google") {
-    return { label: "Google 已停用", googleDisabled: true, tone: "bad", detail: "Google 已停用此账号的 Antigravity 服务。时间为 Magpie 的重试期限。", ...scope }
-  }
-  const label = rate ? "限流" : restLabels.get(rest.why) || (model ? "模型冷却" : "冷却中")
-  if (rest.why === "quota" && !rate) {
-    return { label, tone: "warn", timing: "cooldown", detail: "网关冷却结束后可重试", ...scope }
-  }
-  return { label, tone: "warn", ...scope }
 }
 
 // One immutable file snapshot serves every row in the table. Group once by account.
@@ -118,11 +82,16 @@ function savedRests(key, rests, notices, now) {
 // raw error, verification link, login key or historical notice to a caller.
 export function accountLimits(id, key, { quotas, live, rests }, now = Date.now()) {
   const entry = quotas?.[id + "/" + key]
-  const quota_windows = quotaWindows(entry, now, true).map(w => ({
-    pool: w.pool, name: w.name, span_seconds: w.span, models: w.models,
-    used: w.used, remaining: w.used === null ? null : Number((100 - w.used).toFixed(6)),
-    exhausted: w.used === null ? null : w.used === 100, resets_at: w.resetsAt, stale: w.stale,
-  }))
+  const quota_windows = []
+  visitWindows(entry, now, (row, meta, pool, used, reset, stale) => {
+    const model = windowModel(row, meta)
+    const models = list(meta?.models).map(text).filter(Boolean)
+    quota_windows.push({
+      pool, name: text(row.name), span_seconds: windowSpan(meta), models: !models.length && model ? [model] : models,
+      used, remaining: used === null ? null : Number((100 - used).toFixed(6)),
+      exhausted: used === null ? null : used === 100, resets_at: timestamp(reset), stale,
+    })
+  })
   const rows = live ? list(live[key]) : savedRests(id + "@" + key, rests, null, now)
   const cooldowns = []
   for (const row of rows) {
@@ -138,65 +107,136 @@ export function accountLimits(id, key, { quotas, live, rests }, now = Date.now()
     cooldown_source: live ? "live" : rests ? "file" : "unavailable" }
 }
 
-export function accountStatus({ id, user, login, provider, rests, notices, quotas, misses, live, now = Date.now() }) {
-  const key = user.toLowerCase()
+export function accountStatus(context) {
+  return readStatus(context, context.user.toLowerCase(), context.login)
+}
+
+export function accountSummary(context, login, query = {}) {
+  return readStatus(context, login.key ?? login.user.toLowerCase(), login, query)
+}
+
+// The list pass collects labels and numeric keys only. Allocate display tags,
+// window objects and ISO timestamps only for the requested page.
+function readStatus({ id, provider, rests, notices, quotas, misses, live, now = Date.now() }, key, login, query) {
   const entry = quotas?.[id + "/" + key]
-  const asOf = iso(entry?.at)
-  const windows = quotaWindows(entry, now)
-  const tags = []
+  const asOf = epoch(entry?.at)
+  const tags = query ? null : []
+  const windows = query ? null : []
+  const labels = []
+  const summary = query && { rest: false, quota: false, google: false, labels, pools: [], nextMetricExpiry: null }
+  if (query?.status === "reset-soon") summary.resetSoon = false
+  if (query?.sort === "quota") summary.quotaValue = Infinity
+  if (query?.sort === "reset") summary.resetValue = Infinity
+  let healthy = true
+  function add(label, tone, fields) {
+    if (!labels.includes(label)) labels.push(label)
+    if (tone !== "ok" && tone !== "info") healthy = false
+    if (tags) tags.push({ label, tone, ...fields })
+  }
+  function expiry(ms) {
+    if (summary && ms > now && (summary.nextMetricExpiry === null || ms < summary.nextMetricExpiry)) summary.nextMetricExpiry = ms
+  }
+  // Keep diagnostics categorical. Raw messages can contain verification links or credentials.
+  function failure(why, fallback, tone, detail) {
+    const disabled = /disabled in this account for violation of Terms of Service|Google has disabled this account's access to Antigravity/i.test(why)
+    const label = disabled ? "Google 已停用" : quotaFailure(why) || fallback
+    if (summary && disabled) summary.google = true
+    if (!labels.includes(label)) add(label, tone, tags && { ...(disabled && { googleDisabled: true }), ...(detail && { detail }) })
+  }
 
   // The live list includes current cooldowns and unexpired notices, including per-model ones.
   const rows = live ? list(live.accountRests?.[key]) : savedRests(id + "@" + key, rests, notices, now)
   for (const row of rows) {
-    const tag = restTag(row, now)
-    if (tag) tags.push(tag)
+    const until = epoch(row?.until)
+    const model = text(row?.model)
+    const rate = row?.why === "rate" || row?.rate
+    const scope = tags && { ...(model && { model }), ...(until && { until: timestamp(until) }) }
+    if (row?.notice) {
+      // Magpie retains a notice without a vendor deadline for up to 35 days.
+      if (until ? until <= now : !(Date.parse(row.at) > now - 35 * 86400000)) continue
+      if (!rate && row.why !== "quota") continue
+      add(rate ? "曾限流" : "曾耗尽配额", "info", tags && { detail: "历史通知，当前冷却状态以网关为准",
+        ...(!rate && until && { timing: "notice" }), ...scope })
+      continue
+    }
+    if (!(until > now)) continue
+    const cooldown = rate ? "rate" : row.why === "quota" ? "quota" : "other"
+    if (summary) {
+      summary.rest = true
+      if (cooldown === "quota") summary.quota = true
+      expiry(until)
+    } else scope.cooldown = cooldown
+    if (row.why === "restricted" && row.by === "disabled" && row.vendor === "Google") {
+      if (summary) summary.google = true
+      add("Google 已停用", "bad", tags && { googleDisabled: true, detail: "Google 已停用此账号的 Antigravity 服务。时间为 Magpie 的重试期限。", ...scope })
+    } else {
+      const label = rate ? "限流" : restLabels.get(row.why) || (model ? "模型冷却" : "冷却中")
+      add(label, "warn", tags && cooldown === "quota" ? { timing: "cooldown", detail: "网关冷却结束后可重试", ...scope } : scope)
+    }
   }
-  const current = list(live?.account?.logins).find(l => text(l?.user).toLowerCase() === key) ?? login
+
+  const current = (live?.byUser ? live.byUser.get(key) : list(live?.account?.logins).find(l => text(l?.user).toLowerCase() === key)) ?? login
   const host = live ?? provider
-  if (current?.lapsed) {
-    const failure = failureTag(current.lapsed, "需重新登录")
-    if (!tags.some(t => t.label === failure.label)) tags.push({ ...failure, tone: "bad" })
-  }
+  if (current?.lapsed) failure(current.lapsed, "需重新登录", "bad")
   if (host?.off && (!host.offUntil || Date.parse(host.offUntil) > now)) {
-    tags.push({ label: "提供商已停用", tone: "muted", ...(host.offUntil && { until: iso(host.offUntil) }) })
+    add("提供商已停用", "muted", tags && host.offUntil && { until: iso(host.offUntil) })
   }
-  if (host?.switchOnly) tags.push({ label: "仅切换登录", tone: "info" })
+  if (host?.switchOnly) add("仅切换登录", "info")
   const timedOff = Date.parse(current?.offUntil) > now
   if (timedOff || (current?.paused && !current.offUntil)) {
-    tags.push({ label: "已暂停", tone: "muted", ...(timedOff && { until: iso(current.offUntil) }) })
+    add("已暂停", "muted", tags && timedOff && { until: iso(current.offUntil) })
   } else if (current?.on === false && !current.offUntil) {
-    tags.push({ label: "已停用", tone: "muted" })
+    add("已停用", "muted")
   } else if (current?.on || current?.offUntil) {
-    tags.push({ label: "已启用", tone: "ok", detail: "账号开关已开启" })
+    add("已启用", "ok", tags && { detail: "账号开关已开启" })
   }
-  if (login?.first) tags.push({ label: "首选", tone: "info" })
-  if (text(live?.account?.agyOn).toLowerCase() === key) tags.push({ label: "agy 当前登录", tone: "info" })
+  if (login?.first) add("首选", "info")
+  if (text(live?.account?.agyOn).toLowerCase() === key) add("agy 当前登录", "info")
+
+  let hasWindows = false, hasReading = false, hasStale = false
+  const exhausted = new Map()
+  visitWindows(entry, now, (row, meta, pool, used, reset, stale) => {
+    hasWindows = true
+    if (stale) hasStale = true
+    if (used !== null) hasReading = true
+    if (summary) {
+      if (pool && !summary.pools.includes(pool)) summary.pools.push(pool)
+      if (used !== null && (!query.pool || query.pool === pool)) {
+        if (query.status === "reset-soon" && reset && reset <= now + 3_600_000) summary.resetSoon = true
+        if (query.sort === "quota") summary.quotaValue = Math.min(summary.quotaValue, 100 - used)
+        if (query.sort === "reset" && reset) summary.resetValue = Math.min(summary.resetValue, reset)
+      }
+    } else {
+      const model = windowModel(row, meta)
+      windows.push({ pool, name: text(row.name), used, span: windowSpan(meta), resetsAt: timestamp(reset), stale,
+        ...(used === null && { display: stale ? "待更新" : "暂无读数" }), ...(model && { model }) })
+    }
+    // All exhausted windows in a pool must reset. Any unknown deadline wins.
+    if (used !== 100) return
+    const model = pool || windowModel(row, meta)
+    const previous = exhausted.get(model)
+    if (previous !== null && (!previous || !reset || reset > previous)) exhausted.set(model, reset)
+  })
 
   // A newer failed read can coexist with the last good snapshot. A held reading is not an error.
   const miss = list(misses?.[id + "|" + key]).at(-1)
-  if (text(miss?.why) && Date.parse(miss.to) > (asOf ? Date.parse(asOf) : 0)) {
-    const failure = failureTag(miss.why, "配额读取失败")
-    if (!tags.some(t => t.label === failure.label)) tags.push({ ...failure, tone: "warn", detail: "最近一次配额读取失败" })
-  } else if (!windows.length) {
-    tags.push({ label: "未读取配额", tone: "muted" })
+  if (text(miss?.why) && Date.parse(miss.to) > (asOf ?? 0)) {
+    failure(miss.why, "配额读取失败", "warn", "最近一次配额读取失败")
+  } else if (!hasWindows) {
+    add("未读取配额", "muted")
   }
-  // A pool needs every exhausted window to reset. If any deadline is
-  // unknown, the first known reset would promise recovery too early.
-  const exhausted = new Map()
-  for (const w of windows) {
-    if (w.used !== 100) continue
-    const model = w.pool || w.model || ""
-    const previous = exhausted.get(model)
-    if (previous === null) continue
-    if (!previous || !w.resetsAt || Date.parse(w.resetsAt) > Date.parse(previous)) exhausted.set(model, w.resetsAt)
+  for (const [model, reset] of exhausted) {
+    if (summary) {
+      summary.quota = true
+      expiry(reset)
+    }
+    const until = tags && timestamp(reset)
+    if (tags?.some(t => t.timing === "cooldown" && (t.model || "") === model && t.until === until)) continue
+    add("配额耗尽", "warn", tags && { timing: "reset", model, until, detail: "额度窗口已用尽" })
   }
-  for (const [model, until] of exhausted) {
-    if (tags.some(t => t.timing === "cooldown" && (t.model || "") === model && t.until === until)) continue
-    tags.push({ label: "配额耗尽", tone: "warn", timing: "reset", model, until, detail: "额度窗口已用尽" })
+  if (hasStale) add("配额待更新", "muted")
+  if (live && current?.on && hasReading && healthy) {
+    add("正常", "ok", tags && { detail: "已有有效额度读数，网关当前未报告限制" })
   }
-  if (windows.some(w => w.stale)) tags.push({ label: "配额待更新", tone: "muted" })
-  if (live && current?.on && windows.some(w => w.used != null) && tags.every(t => t.tone === "ok" || t.tone === "info")) {
-    tags.push({ label: "正常", tone: "ok", detail: "已有有效额度读数，网关当前未报告限制" })
-  }
-  return { tags, windows, asOf }
+  return summary ?? { tags, windows, asOf: timestamp(asOf) }
 }

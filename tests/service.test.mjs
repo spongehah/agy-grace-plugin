@@ -41,7 +41,7 @@ async function fixture(run, size = 2) {
 }
 
 for (const size of [10, 100, 500]) test("redacted snapshot with " + size + " accounts and live lanes", () => fixture(async ({ manager }) => {
-  const state = await manager.state()
+  const state = await manager.state({ pageSize: 1000 })
   assert.equal(state.accounts.length, size)
   const [a, b] = state.accounts
   assert.equal(a.name, "alpha")
@@ -243,8 +243,9 @@ async function heldBatch({ manager, gateway, calls }, options, inspect, answer =
     const active = await waitForBatch(manager, () => calls.length >= job.concurrency)
     assert.equal(active.id, job.id)
     assert.equal(calls.length, job.concurrency)
-    assert.equal(active.items.filter(item => item.outcome === "running").length, job.concurrency)
-    assert.equal(active.items.filter(item => item.outcome === "queued").length, options.ids.length - job.concurrency)
+    assert.equal(active.counts.running, job.concurrency)
+    assert.equal(active.counts.queued, options.ids.length - job.concurrency)
+    assert.equal(active.items.length, Math.min(20, options.ids.length))
     await inspect?.(active)
   } finally {
     release()
@@ -275,6 +276,59 @@ test("quota batches reject competing refreshes and stop only work still queued",
 }, 8))
 
 const resolveLogin = async () => ({ provider: "agy-cli", logins: [{ id: "a", user: "a@x" }] })
+
+test("quota progress, stop and dismissal keep pages separate from global counts and visible buttons", async () => {
+  const resolve = async ids => ({ provider: "agy-cli", logins: ids.map(id => ({ id, user: id + "@x" })) })
+  let release
+  const hold = new Promise(resolve => { release = resolve })
+  const manager = quotaRefresh(resolve, () => hold)
+  const ids = batchIDs(51)
+  const query = { page: "2", pageSize: "20", visible: "0,50,unknown" }
+  const { job } = await manager.refreshbatch({ ids, concurrency: 2 }, query)
+  try {
+    assert.deepEqual(job.items.map(i => i.id), ids.slice(20, 40))
+    assert.deepEqual([job.total, job.page, job.pageSize], [51, 2, 20])
+    assert.deepEqual(job.counts, { updated: 0, unchanged: 0, failed: 0, skipped: 0, queued: 49, running: 2 })
+    assert.deepEqual(job.outcomes, { 0: "running", 50: "queued" })
+    assert.ok(!JSON.stringify(job).includes("50@x"))
+    const stopped = (await manager.stoprefresh({ id: job.id }, { ...query, page: "100" })).job
+    assert.equal(stopped.page, 3)
+    assert.equal(stopped.items.length, 11)
+    assert.equal(stopped.counts.skipped, 49)
+    assert.deepEqual(stopped.outcomes, { 0: "running", 50: "skipped" })
+    assert.equal(job.counts.skipped, 0)
+  } finally {
+    release({ outcome: "updated" })
+  }
+  await waitForBatch(manager, job => !job.running)
+  const result = (await manager.refreshbatch(undefined, {})).job
+  assert.equal(result.items.length, 20)
+  assert.equal(result.counts.updated, 2)
+  assert.deepEqual(result.outcomes, {})
+  assert.deepEqual(await manager.dismissrefresh({ id: job.id }, query), { job: null })
+})
+
+test("updated quota pages reconcile successful IDs only, without exposing the whole batch", async () => {
+  const ids = batchIDs(1016)
+  const resolve = async ids => ({ provider: "agy-cli", logins: ids.map(id => ({ id, user: id + "@x" })) })
+  const manager = quotaRefresh(resolve, async (_, row) => {
+    if (row.id === "4") throw new Error("hidden")
+    return { outcome: row.id === "2" ? "unchanged" : "updated" }
+  })
+  const start = (await manager.refreshbatch({ ids }, {})).job
+  assert.equal(start.items.length, 20)
+  await waitForBatch(manager, job => !job.running)
+  const query = { updated: "1", pageSize: "10000" }
+  const first = (await manager.refreshbatch(undefined, query)).job
+  const last = (await manager.refreshbatch(undefined, { ...query, page: "2" })).job
+  assert.equal(first.pageSize, 1000)
+  assert.equal(first.total, 1014)
+  assert.equal(first.items.length, 1000)
+  assert.equal(last.items.length, 14)
+  assert.equal(last.counts.unchanged, 1)
+  assert.equal(last.counts.failed, 1)
+  assert.deepEqual(first.items.concat(last.items).map(i => i.id), ids.filter(id => id !== "2" && id !== "4"))
+})
 
 test("the five-minute quota result lifetime starts at completion and polling does not extend it", async () => {
   let now = 1000, finish
@@ -339,6 +393,7 @@ test("quota concurrency defaults to all selected and never creates surplus worke
     calls.length = 0
     const finished = await heldBatch(context, options)
     assert.equal(new Set(calls).size, options.ids.length)
+    assert.equal(finished.counts.unchanged, options.ids.length)
     assert.ok(finished.items.every(item => item.outcome === "unchanged"))
   }
 }, 40))

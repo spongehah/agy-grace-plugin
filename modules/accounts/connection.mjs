@@ -1,55 +1,65 @@
 import { problem } from "../../core/gateway.mjs"
+import { pageOf } from "./list.mjs"
 import { gatewayLogins } from "./pins.mjs"
 
-function chatModel(row, provider) {
-  if (typeof row?.id !== "string" || !row.id.startsWith(provider + "/") || (row.owned_by && row.owned_by !== provider)) return
+function supportsChat(row, provider) {
+  if (typeof row?.id !== "string" || !row.id.startsWith(provider + "/") || (row.owned_by && row.owned_by !== provider)) return false
   const out = row.modalities?.output
-  if (Array.isArray(out) && out.length && !out.includes("text")) return
+  return !Array.isArray(out) || !out.length || out.includes("text")
+}
+
+function effortsOf(row) {
   const levels = row.reasoning_levels ?? row.supported_reasoning_levels?.map(item => item.effort) ?? []
-  const efforts = [...new Set(levels.filter(level => typeof level === "string" && level))]
-  return { id: row.id, name: row.display_name || row.id, efforts }
+  return [...new Set(levels.filter(level => typeof level === "string" && level))]
 }
 
 export function connectionTests(gateway, resolve) {
   // Resolve all pins again at dispatch, independently of the model picker.
-  async function catalog(provider, logins, signal) {
-    const accounts = gatewayLogins(provider, await gateway.accounts(provider, true, signal))
-    const rows = new Map()
-    for (const { key } of logins) {
-      const row = accounts.get(key)
-      if (!row) continue
-      const models = new Map()
-      for (const item of row.models ?? []) {
-        const model = chatModel(item, provider)
-        if (model) models.set(model.id, model)
-      }
-      rows.set(key, { pin: row.pin, models })
-    }
-    return rows
+  async function catalog(provider, signal) {
+    return gatewayLogins(provider, await gateway.accounts(provider, true, signal))
   }
 
-  async function testmodels({ ids }) {
+  async function testmodels({ ids }, query = {}) {
+    const search = (query?.q ?? "").trim().toLowerCase()
     const { provider, logins } = await resolve(ids)
-    const rows = await catalog(provider, logins)
+    const rows = await catalog(provider)
     const choices = new Map()
     for (const login of logins) {
-      const account = rows.get(login.key)
-      if (!account) continue
-      for (const model of account.models.values()) {
-        const choice = choices.get(model.id)
+      const models = rows.get(login.key)?.models ?? []
+      const seen = new Set()
+      // Keep the last eligible occurrence per account, as at dispatch.
+      for (let i = models.length - 1; i >= 0; i--) {
+        const row = models[i]
+        if (!supportsChat(row, provider) || seen.has(row.id)) continue
+        seen.add(row.id)
+        const choice = choices.get(row.id)
         if (choice) choice.count++
-        else choices.set(model.id, { ...model, count: 1 })
+        else choices.set(row.id, { id: row.id, name: row.display_name || row.id, count: 1, row })
       }
     }
-    return { models: [...choices.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)) }
+    const models = [...choices.values()]
+      .filter(m => !search || m.id.toLowerCase().includes(search) || m.name.toLowerCase().includes(search))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+    // Keep only a reference while ranking. Read model details after slicing.
+    const detail = ({ id, name, count, row }) => ({ id, name, count, efforts: effortsOf(row) })
+    // A retry opens on the page containing the previous choice, even after reordering.
+    let { items, total, page, pageSize } = pageOf(models, query)
+    if (query.model) {
+      const index = models.findIndex(m => m.id === query.model)
+      if (index >= 0) {
+        page = Math.floor(index / pageSize) + 1
+        items = models.slice((page - 1) * pageSize, page * pageSize)
+      }
+    }
+    return { models: items.map(detail), total, page, pageSize }
   }
 
   function send(provider, account, { model, effort = "", prompt = "Hi" }, signal) {
     if (signal?.aborted) throw problem("测试已取消", 499)
     if (!account) throw problem("网关未能唯一匹配此账号，请刷新列表", 409)
-    const choice = account.models.get(model)
+    const choice = account.models?.findLast(row => row?.id === model && supportsChat(row, provider))
     if (!choice) throw problem("该账号不提供所选模型")
-    if (effort !== "" && !choice.efforts.includes(effort)) throw problem("模型不支持所选思考强度")
+    if (effort !== "" && !effortsOf(choice).includes(effort)) throw problem("模型不支持所选思考强度")
     return gateway.chat(provider, account.pin, choice.id, effort, prompt.trim() || "Hi", signal)
   }
 
@@ -59,7 +69,7 @@ export function connectionTests(gateway, resolve) {
     const { provider, logins } = await resolve(ids)
     let rows
     try {
-      if (!signal?.aborted) rows = await catalog(provider, logins, signal)
+      if (!signal?.aborted) rows = await catalog(provider, signal)
     } catch (error) {
       if (!signal?.aborted) throw error
     }

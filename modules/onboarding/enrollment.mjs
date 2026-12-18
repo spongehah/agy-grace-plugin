@@ -2,7 +2,7 @@ import { problem } from "../../core/gateway.mjs"
 import { maskValues } from "../../core/diagnostic.mjs"
 import { gatewayLogins } from "../accounts/pins.mjs"
 import { accountLimits } from "../accounts/status.mjs"
-import { deleteProxies, importOne, listProxies, planOne } from "../proxies/service.mjs"
+import { deleteProxies, importOne, listProxies, planOne, savedProxies } from "../proxies/service.mjs"
 
 const userKey = user => user.trim().toLowerCase()
 const changed = () => problem("代理或账号已发生变化，请核对绑定", 409)
@@ -37,21 +37,49 @@ function loginURL(url, proxy) {
   return url.replace("://", "://" + user + pass + "@")
 }
 
+// Slice matching references first. Only page members can become public response rows.
+function pageOf(rows, page, pageSize) {
+  const start = (page - 1) * pageSize
+  return { items: rows.slice(start, start + pageSize), total: rows.length, page, pageSize }
+}
+
 // Expose only account identifiers and proxy references, never raw login records.
 export function createEnrollment(snapshot, config, assignProxy, writeProxies, gateway, store) {
-  async function proxies() {
-    const { settings, providers } = await config()
-    return listProxies(settings, providers).map(({ id, name }) => ({ id, name }))
+  async function proxies({ q, proxy_id, page = 1, pageSize = 100 } = {}) {
+    const { settings } = await config()
+    let matches = savedProxies(settings)
+    if (q) {
+      const name = q.toLowerCase()
+      matches = matches.filter(row => row.name.toLowerCase().includes(name))
+    } else if (proxy_id) {
+      matches = matches.filter(row => row.id === proxy_id)
+    }
+    const { items, ...meta } = pageOf(matches, page, pageSize)
+    return { data: items.map(({ id, name }) => ({ id, name })), ...meta }
   }
 
-  async function catalog(provider) {
-    // A catalog miss must not turn a committed import into a retry.
-    try { return gatewayLogins(provider, await gateway.accounts(provider, false)) }
-    catch { return null }
+  async function catalog(provider, users, pin) {
+    try {
+      // The gateway lists all IDs. Narrow by user (or requested ID), retaining
+      // any conflicting owner of an ID or conflicting ID of a requested user.
+      const rows = await gateway.accounts(provider, false)
+      const keys = new Set()
+      for (const row of rows) {
+        if (row?.provider !== provider || row.kind !== "account" || typeof row.user !== "string") continue
+        if (pin) {
+          if (provider + "/" + row.id === pin) keys.add(userKey(row.user))
+        } else if (users.has(userKey(row.user))) keys.add(row.id)
+      }
+      const candidates = rows.filter(row => pin
+        ? typeof row?.user === "string" && keys.has(userKey(row.user))
+        : keys.has(row?.id))
+      return gatewayLogins(provider, candidates)
+    } catch { return null } // A lookup failure must never replay a committed import.
   }
 
   async function withPins(provider, items) {
-    const logins = items.some(item => item.user) ? await catalog(provider) : null
+    const users = new Set(items.filter(item => item.user).map(item => userKey(item.user)))
+    const logins = users.size ? await catalog(provider, users) : null
     return items.map(item => ({ ...item, pin: logins?.get(userKey(item.user ?? ""))?.pin ?? null }))
   }
 
@@ -90,14 +118,13 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
       matches = rows.filter(row => row.id === account_id)
     } else if (pin && rows.length) {
       // Resolve a pin once against the gateway's actual account IDs.
-      const logins = await catalog(provider.id)
+      const logins = await catalog(provider.id, null, pin)
       matches = rows.filter(row => logins?.get(row.key)?.pin === pin)
     }
-    const total = matches.length
-    const start = (page - 1) * pageSize
-    if (start >= total) return { data: [], total, page, pageSize }
+    const { items: selected, ...meta } = pageOf(matches, page, pageSize)
+    if (!selected.length) return { data: [], ...meta }
     // Only assemble account details for the requested page.
-    const items = matches.slice(start, start + pageSize).map(({ id, user, key, on, plan }) => {
+    const items = selected.map(({ id, user, key, on, plan }) => {
       const choice = provider.accountProxies?.[key] || provider.proxy || settings.proxy || ""
       return { id, user, name: provider.accountNames?.[key] || user, on, plan: plan || "",
         proxy_id: choice.startsWith("@") ? choice.slice(1) : choice === "direct" ? "direct" : null }
@@ -109,7 +136,7 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     const limits = { quotas, ...active }
     const now = Date.now()
     const data = pinned.map(item => ({ ...item, ...accountLimits(provider.id, userKey(item.user), limits, now) }))
-    return { data, total, page, pageSize }
+    return { data, ...meta }
   }
 
   async function prepare(proxy, oauth = false) {

@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createGateway } from "../core/gateway.mjs"
+import { connectionTests } from "../modules/accounts/connection.mjs"
 import { createStore } from "../core/storage.mjs"
 import { createManager } from "../modules/accounts/service.mjs"
 
@@ -75,6 +76,55 @@ test("model choices and counts use the selected accounts' advertised models", fi
   const one = await manager.testmodels({ ids: ["B"] })
   assert.deepEqual(one.models.map(m => m.id), [model])
 }))
+
+test("model pages search the whole catalog, count distinct accounts and locate a retry", fixture(async ({ manager, accounts, chats }) => {
+  accounts[1].models.push(extra, ...Array.from({ length: 22 }, (_, i) => ({
+    id: "agy-cli/x-" + i, display_name: "Synthetic " + String(i).padStart(2, "0"),
+  })))
+  const list = query => manager.testmodels({ ids: ["A", "B"] }, query)
+  const all = await list({ pageSize: 100 })
+  assert.equal(all.models.length, 24)
+  assert.equal(all.models.find(m => m.id === extra.id).count, 1)
+  const first = await list()
+  assert.equal(first.total, 24)
+  assert.deepEqual(first.models, all.models.slice(0, 20))
+  assert.deepEqual((await list({ page: "2" })).models, all.models.slice(20))
+  const found = await list({ q: "  SYNTHETIC 2 ", pageSize: "1", page: "2" })
+  assert.equal(found.total, 2)
+  assert.equal(found.models[0].id, "agy-cli/x-21")
+  assert.equal((await list({ q: "AGY-CLI/X-21" })).total, 1)
+  assert.equal((await list({ q: "none" })).total, 0)
+  assert.equal((await list({ model: "agy-cli/x-21" })).page, 2)
+  assert.equal((await list({ pageSize: "2000" })).pageSize, 1000)
+  await assert.rejects(list({ page: "0" }), e => e.status === 400)
+  await assert.rejects(list({ pageSize: "1.5" }), e => e.status === 400)
+  assert.equal(chats.length, 0)
+}))
+
+test("model picker only reads reasoning levels for the requested page", async () => {
+  const seen = []
+  const models = Array.from({ length: 45 }, (_, i) => ({
+    id: "agy-cli/model-" + String(i).padStart(2, "0"),
+    get reasoning_levels() {
+      assert.ok(i >= 20 && i < 40, "off-page model " + i)
+      seen.push(i)
+      return ["high"]
+    },
+  }))
+  const gateway = {
+    accounts: async () => [{ kind: "account", provider, user: "u", id: "x", pin: "agy-cli/x", models }],
+    chat: async () => ({ ok: true }),
+  }
+  const tests = connectionTests(gateway, async () => ({ provider, logins: [{ key: "u", id: "x" }] }))
+  const page = await tests.testmodels({ ids: ["x"] }, { page: "2" })
+  assert.equal(page.total, 45)
+  assert.equal(page.models.length, 20)
+  assert.deepEqual(seen, Array.from({ length: 20 }, (_, i) => i + 20))
+  assert.deepEqual(page.models[0], { id: "agy-cli/model-20", name: "agy-cli/model-20", count: 1, efforts: ["high"] })
+  seen.length = 0
+  await tests.testaccount({ id: "x", model: page.models[0].id, effort: "high" })
+  assert.deepEqual(seen, [20])
+})
 
 test("chat uses the gateway pin, requested effort and prompt, and returns only reply and usage", fixture(async ({ manager, chats, calls }) => {
   const result = await manager.testaccount({ id: "A", model, effort: "high", prompt: "请回复 Hello", pin: "agy-cli/y" })

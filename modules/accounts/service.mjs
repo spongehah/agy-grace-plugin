@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto"
 import { problem } from "../../core/gateway.mjs"
-import { accountStatus } from "./status.mjs"
+import { accountStatus, accountSummary } from "./status.mjs"
+import { accountPage, pageOf } from "./list.mjs"
+import { importIndices } from "../proxies/preview.mjs"
 import { periods } from "../../core/periods.mjs"
 import { createUsageReader, emptyUsage } from "./usage.mjs"
 import { connectionTests } from "./connection.mjs"
 import { groupedRead, quotaRefresh } from "./refresh.mjs"
 import { createEnrollment } from "../onboarding/enrollment.mjs"
-import { createProbe, listProxies, previewImport, applyImport, saveProxy, deleteProxies } from "../proxies/service.mjs"
+import { createProbe, savedProxies, proxyLabel, proxyOptionsPage, proxyPage, previewIndex, applyImport, saveProxy, deleteProxies } from "../proxies/service.mjs"
 
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 const keyOf = user => user.trim().toLowerCase()
@@ -61,18 +63,39 @@ function checkedAddress(choice) {
   }
 }
 
-function accountProxy(provider, key, settings, proxies) {
-  const own = Object.hasOwn(provider.accountProxies ?? {}, key) ? provider.accountProxies[key] : ""
-  const value = own || provider.proxy || settings.proxy || ""
-  const source = own ? "账号" : provider.proxy ? "供应商" : "全局"
-  const choice = own && !own.startsWith("@") && own !== "direct" ? "custom" : own
-  if (!value || value === "direct") return { source, choice, name: value ? "直连" : "系统默认", url: "" }
-  if (value.startsWith("@")) {
-    const item = proxies.find(p => "@" + p.id === value)
-    return { source, choice, name: item?.name || "代理已失效", url: item?.url || "" }
+// A proxy name is sufficient for filters and counts. Resolve a sanitized address
+// only for a URL search or a visible row, once per connection per snapshot.
+function accountRouting(provider, settings, saved) {
+  const named = new Map(saved.map(p => ["@" + p.id, p]))
+  const urls = new Map()
+  const own = l => Object.hasOwn(provider.accountProxies ?? {}, l.key) ? provider.accountProxies[l.key] : ""
+  const value = l => own(l) || provider.proxy || settings.proxy || ""
+  function proxyUrl(login) {
+    const ref = value(login)
+    if (!ref || ref === "direct") return ""
+    if (!urls.has(ref)) {
+      if (ref.startsWith("@")) urls.set(ref, named.has(ref) ? proxyLabel(named.get(ref)).url : "")
+      else {
+        try { urls.set(ref, checkedAddress(ref)) }
+        catch { urls.set(ref, "") }
+      }
+    }
+    return urls.get(ref)
   }
-  try { return { source, choice, name: "自定义代理", url: checkedAddress(value) } }
-  catch { return { source, choice, name: "代理地址异常", url: "" } }
+  function proxyMode(login) {
+    const ref = value(login)
+    if (!ref || ref === "direct") return ref ? "直连" : "系统默认"
+    if (ref.startsWith("@")) return named.get(ref)?.name ? "" : "代理已失效"
+    return proxyUrl(login) ? "自定义代理" : "代理地址异常"
+  }
+  const proxyName = login => named.get(value(login))?.name || proxyMode(login)
+  function detail(login) {
+    const ref = own(login)
+    const source = ref ? "账号" : provider.proxy ? "供应商" : "全局"
+    const choice = ref && !ref.startsWith("@") && ref !== "direct" ? "custom" : ref
+    return { source, choice, name: proxyName(login), url: proxyUrl(login) }
+  }
+  return { proxyMode, proxyName, proxyUrl, detail }
 }
 
 function selected(state, ids) {
@@ -88,7 +111,6 @@ function selected(state, ids) {
 
 export function createManager(store, gateway, directory) {
   const usage = createUsageReader(directory)
-  let current
   async function config() {
     const [s, p] = await Promise.all([store.read("settings.json"), store.read("providers.json")])
     return { s, p, settings: s.value, providers: p.value, proxyRevision: digest([s.revision, p.revision]) }
@@ -118,75 +140,164 @@ export function createManager(store, gateway, directory) {
     return totals?.get(key) ?? { lastUsed: null, usage: totals ? emptyUsage() : [] }
   }
 
-  async function stats() {
-    if (!current?.rows.length) return { stats: {} }
-    const { id, rows } = current
-    const totals = await usage(id, (await store.read("settings.json")).value)
-    return { stats: Object.fromEntries(rows.map(l => [l.id, readings(totals, l.key)])) }
+  // Keep only the provider's identity index between polls, never a tab's page or credentials.
+  let identities
+  function indexAccounts({ provider, rows }) {
+    identities = { id: provider.id, rows: rows.map(({ id, key }) => ({ id, key })), at: Date.now() }
   }
 
-  async function state() {
-    const { provider, settings, providers, rows, revision, proxyRevision, disabled, live } = await snapshot(true)
+  async function scope(query) {
+    if (!identities || Date.now() - identities.at >= 30000) indexAccounts(await refreshSnapshot())
+    const { id, rows } = identities
+    const ids = query.ids == null ? null : new Set(query.ids.split(","))
+    const { items, ...meta } = pageOf(ids ? rows.filter(row => ids.has(row.id)) : rows, query)
+    return { id, rows, items, meta }
+  }
+
+  async function stats(query = {}) {
+    const { id, items, meta } = await scope(query)
+    const totals = items.length && await usage(id, (await store.read("settings.json")).value, Date.now(), { keys: items.map(l => l.key) })
+    return { ...meta, stats: Object.fromEntries(items.map(l => [l.id, readings(totals, l.key)])) }
+  }
+
+  async function proxyoptions(query = {}) {
+    const { settings, proxyRevision } = await config()
+    return { ...proxyOptionsPage(settings, query), proxyRevision }
+  }
+
+  // Coalesce concurrent list reads. Writes still take a fresh snapshot for revision checks.
+  const listSnapshot = groupedRead(() => snapshot(true))
+  const readLanes = groupedRead(() => gateway.lanes())
+  const readStatusFiles = groupedRead(async () => {
     const warnings = []
-    const id = provider.id
-    const proxies = listProxies(settings, providers)
     const optional = async name => {
-      try { return (await store.read(name)).value }
+      try { return (await store.read(name, {}, true)).value }
       catch { warnings.push(name + " 暂不可读"); return {} }
     }
-    const [totals, quotas, misses, rests, notices] = await Promise.all([
-      rows.length ? usage(id, settings).catch(() => null) : new Map(),
+    const [quotas, misses, rests, notices] = await Promise.all([
       optional("quotas.json"), optional("quota-misses.json"), optional("rests.json"), optional("limit-notices.json"),
     ])
+    return { quotas, misses, rests, notices, warnings }
+  })
+
+  async function state(query = {}) {
+    const proxyView = query.view === "proxies", selection = query.projection === "selection"
+    const snap = await (proxyView ? refreshSnapshot() : listSnapshot())
+    const { provider, settings, providers, rows, revision, proxyRevision, disabled } = snap
+    const warnings = []
+    const id = provider.id
+    const base = { revision, proxyRevision, warnings, admin: !!snap.live }
+    if (proxyView && selection) return { ...base, ...proxyPage(settings, providers, query) }
+    const saved = savedProxies(settings)
+    const routing = accountRouting(provider, settings, saved)
+    if (proxyView) {
+      const counts = new Map()
+      for (const login of rows) {
+        const name = routing.proxyName(login)
+        counts.set(name, (counts.get(name) ?? 0) + 1)
+      }
+      return { ...base, ...proxyPage(settings, providers, query, counts) }
+    }
+
+    indexAccounts(snap)
+    const logins = snap.live?.account?.logins
+    const byUser = new Map()
+    for (const row of Array.isArray(logins) ? logins : []) {
+      if (typeof row?.user !== "string") continue
+      const key = keyOf(row.user)
+      if (!byUser.has(key)) byUser.set(key, row)
+    }
+    const live = snap.live && { ...snap.live, byUser }
     if (disabled) warnings.push("Magpie 已关闭订阅账号发现")
     else if (!live) warnings.push("仅显示文件快照，实时状态和启停需要本机 Admin 密钥及已启用的 agy-cli")
-    if (!totals) warnings.push("请求日志读取失败，统计暂不可用")
     if (Object.keys(settings.modelProxies ?? {}).some(k => k.startsWith(id + "/"))) warnings.push("部分模型使用独立代理，优先于账号默认代理")
-    const items = rows.map(login => {
-      const { key, user, on, first } = login
-      const status = accountStatus({ id, user, login, provider, rests, notices, quotas, misses, live })
-      const active = live?.account.logins?.find(l => l.user === user)
-      return { id: login.id, user, name: provider.accountNames?.[key] || user, on, first,
-        joinedAt: login.joinedAt,
-        plan: active?.plan || login.plan || quotas?.[id + "/" + key]?.quota?.plan || "",
-        until: active?.until || quotas?.[id + "/" + key]?.quota?.until || null,
-        proxy: accountProxy(provider, key, settings, proxies),
-        limit: provider.accountConcurrency?.[key] ?? provider.maxConcurrency ?? live?.pluginConcurrency ?? null,
-        ...status, ...readings(totals, key) }
+
+    const needLanes = query.sort === "busy" || query.status === "in-flight"
+    const [files, lanes] = await Promise.all([
+      readStatusFiles(),
+      needLanes && rows.length ? readLanes().catch(() => null) : null,
+    ])
+    warnings.push(...files.warnings)
+    const now = Date.now()
+    const context = { ...files, id, provider, live, now }
+    const quota = l => files.quotas?.[id + "/" + l.key]?.quota
+    const name = l => provider.accountNames?.[l.key] || l.user
+    const plan = l => byUser.get(l.key)?.plan || l.plan || quota(l)?.plan || ""
+    async function readUsage(items, sort, period) {
+      if (!items.length) return new Map()
+      try { return await usage(id, settings, now, { keys: items.map(l => l.key), sort, period }) }
+      catch {
+        warnings.push("请求日志读取失败，统计暂不可用")
+        return null
+      }
+    }
+
+    // Phase 1: compare scalar keys and compute provider-wide counts.
+    const { items, ...meta } = await accountPage(rows, saved, query, {
+      ...routing, plan, name, usage: readUsage,
+      summary: login => accountSummary(context, login, query),
+      busy: l => lanes ? lanes[id + "@" + l.key]?.busy ?? 0 : null,
+      prices: async period => {
+        try { return (await priceIndex(period, id)).totals }
+        catch { warnings.push("用量金额暂不可用"); return null }
+      },
     })
-    current = { id, rows: rows.map(({ id, key }) => ({ id, key })) }
-    return { revision, proxyRevision, accounts: items, proxies, admin: !!live, warnings }
+    if (selection) return { ...base, ...meta, accounts: items.map(l => ({
+      id: l.id, user: l.user, name: name(l), on: l.on, proxy: { name: routing.proxyName(l) },
+    })) }
+
+    // Phase 2: materialize status, window, usage and routing details only on this page.
+    const totals = await readUsage(items)
+    const accounts = items.map(login => {
+      const { key, user, on, first, joinedAt } = login
+      return { id: login.id, user, name: name(login), on, first, joinedAt, plan: plan(login),
+        until: byUser.get(key)?.until || quota(login)?.until || null,
+        proxy: routing.detail(login),
+        limit: provider.accountConcurrency?.[key] ?? provider.maxConcurrency ?? live?.pluginConcurrency ?? null,
+        ...accountStatus({ ...context, user, login }), ...readings(totals, key) }
+    })
+    if (needLanes) base.concurrency = lanes ? lanePage(id, rows, items, lanes) : null
+    return { ...base, ...meta, accounts, proxies: [] }
   }
 
   // Share each summary between the list, expanded rows and other open tabs.
   const prices = new Map()
-  async function costs(hours) {
+  async function costs(hours, query = {}) {
+    const { id, items, meta } = await scope(query)
     if (!periods.includes(hours)) throw problem("不支持的用量窗口")
-    if (!current?.rows.length) return { costs: {} }
-    const { id, rows } = current
-    let entry = prices.get(hours)
-    if (entry?.id !== id || Date.now() - entry.at >= 30000) {
-      entry = { id, at: Date.now(), pending: gateway.costs(id, hours) }
-      prices.set(hours, entry)
-    }
-    const totals = await entry.pending
+    if (!items.length) return { ...meta, costs: {} }
+    const { totals, at } = await priceIndex(hours, id)
     const costs = Object.create(null)
-    for (const row of rows) {
-      if (totals.has(row.key)) costs[row.id] = totals.get(row.key)
+    for (const row of items) {
+      const cost = totals.get(row.key)
+      if (cost) costs[row.id] = cost
     }
-    return { costs, at: entry.at }
+    return { ...meta, costs, at }
   }
 
-  async function lanes() {
-    const { id, rows } = current ?? { rows: [] }
-    if (!rows.length) return { lanes: {} }
-    const data = await gateway.lanes()
+  async function priceIndex(hours, id) {
+    let entry = prices.get(hours)
+    if (entry?.id !== id || Date.now() - entry.at >= 30000) {
+      entry = { id, at: Date.now(), pending: gateway.costs(id, hours, true) }
+      prices.set(hours, entry)
+    }
+    return { totals: await entry.pending, at: entry.at }
+  }
+
+  async function lanes(query = {}) {
+    const { id, rows, items, meta } = await scope(query)
+    if (!rows.length) return { ...meta, lanes: {}, active: 0 }
+    return { ...meta, ...lanePage(id, rows, items, await readLanes()) }
+  }
+
+  function lanePage(id, rows, items, data) {
     const lanes = Object.create(null)
-    for (const row of rows) {
+    const active = rows.reduce((sum, row) => sum + (data[id + "@" + row.key]?.busy ?? 0), 0)
+    for (const row of items) {
       const lane = data[id + "@" + row.key]
       if (lane) lanes[row.id] = { busy: lane.busy, waiting: lane.waiting, limit: lane.limit }
     }
-    return { lanes }
+    return { lanes, active }
   }
 
   // Share the same guarded settings write for imports and manual changes.
@@ -210,15 +321,31 @@ export function createManager(store, gateway, directory) {
       : saveProxy(data, input))
   }
 
-  // Bind the preview to both files and to the actual submitted connection data.
-  async function imports({ payload, revision, indices }, save) {
-    const { s, p, settings, providers } = await config()
+  // Page turns only need the redacted plan. Never cache uploaded credentials.
+  const previews = new Map()
+  async function imports(body, save) {
+    const { payload, revision } = body
+    const { s, p, settings, providers, proxyRevision } = await config()
+    if (!save && !payload && revision) {
+      const entry = previews.get(revision)
+      if (!entry || entry.proxyRevision !== proxyRevision || entry.expires <= Date.now()) {
+        throw problem("预览已失效或代理配置已变化，请重新预览", 409)
+      }
+      return { ...entry.index, revision }
+    }
+    // Bind the preview to both files and to the actual submitted connection data.
     const token = digest([s.revision, p.revision, payload])
     if (save && revision !== token) throw stale()
     let preview
-    try { preview = previewImport(settings, providers, payload) }
+    try { preview = previewIndex(settings, providers, payload) }
     catch { throw problem("无法解析 sub2api 代理，请检查文件及已有代理配置") }
-    if (!save) return { ...preview, revision: token }
+    if (!save) {
+      previews.delete(token)
+      if (previews.size >= 4) previews.delete(previews.keys().next().value)
+      previews.set(token, { index: preview, proxyRevision, expires: Date.now() + 10 * 60_000 })
+      return { ...preview, revision: token }
+    }
+    const indices = importIndices(preview, body)
     return writeProxies({ s, p }, data => {
       try { return applyImport(data, providers, payload, indices) }
       catch { throw problem("请选择有效代理并重新预览") }
@@ -322,7 +449,7 @@ export function createManager(store, gateway, directory) {
   })
   const enrollment = createEnrollment(snapshot, config, assignProxy, writeProxies, gateway, store)
   const probe = createProbe(store)
-  return { state, lanes, costs, usage: stats, ...refresh, ...tests, enrollment, probe, probebatch: probe.batch,
+  return { state, proxyoptions, lanes, costs, usage: stats, ...refresh, ...tests, enrollment, probe, probebatch: probe.batch,
     hasAdmin: () => gateway.hasAdmin(), admin: ({ key }) => gateway.configure(key),
     saveproxy: data => editProxies(data, false), deleteproxies: data => editProxies(data, true),
     preview: data => imports(data, false), import: data => imports(data, true),

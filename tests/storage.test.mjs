@@ -31,6 +31,22 @@ test("limits paths and distinguishes missing files from invalid snapshots", fixt
   assert.match(revision, /^[0-9a-f]{64}$/)
 }))
 
+test("list readers share unchanged status files without reusing credentials or stale data", fixture(async (store, dir) => {
+  const read = () => store.read("quotas.json", {}, true)
+  const path = join(dir, "quotas.json")
+  await writeFile(path, '{"used":1}')
+  const first = await read()
+  assert.equal(await read(), first)
+  await writeFile(path, '{"used":2}')
+  assert.deepEqual((await read()).value, { used: 2 })
+  await writeFile(path, "{")
+  await assert.rejects(read(), { status: 503 })
+  await rm(path)
+  assert.deepEqual((await read()).value, {})
+  await writeFile(join(dir, "plugin-auth.json"), "{}")
+  assert.notEqual(await store.read("plugin-auth.json", {}, true), await store.read("plugin-auth.json", {}, true))
+}))
+
 test("rejects symbolic links and hard links", fixture(async (store, dir) => {
   const target = join(dir, "other")
   await writeFile(target, "{}")

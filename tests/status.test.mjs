@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { accountStatus } from "../modules/accounts/status.mjs"
+import { accountStatus, accountSummary } from "../modules/accounts/status.mjs"
 
 const at = "2026-12-17T09:00:00.000Z"
 const until = "2026-12-17T11:00:00.000Z"
@@ -186,4 +186,57 @@ test("exhaustion lasts to the latest known reset per scope unless any exhausted 
     assert.ok(exhausted.every(t => t.timing === "reset"))
     assert.deepEqual(Object.fromEntries(exhausted.map(t => [t.model, t.until])), { Gemini: later, Claude: null, other: until })
   }
+})
+
+test("first-pass labels, metrics and sort keys agree with row details across live and saved states", () => {
+  const key = user.toLowerCase()
+  const login = { key, user, on: true, first: true }
+  const later = "2026-12-18T00:00:00Z"
+  const exhausted = { ["agy-cli/" + key]: { at, quota: { windows: [
+    { pool: "A", used: 100, resetsAt: until }, { pool: "A", used: 100, resetsAt: later },
+    { pool: "B", used: 100, resetsAt: until }, { pool: "B", used: 100 },
+  ] } } }
+  const live = { byUser: new Map([[key, { on: true }]]), account: { agyOn: user } }
+  const disabled = "Google has disabled this account's access to Antigravity"
+  for (const data of [
+    {}, { quotas }, { quotas: exhausted },
+    { live, quotas: { ["agy-cli/" + key]: { quota: { windows: [{ used: 12 }] } } } },
+    { live: { ...live, accountRests: { [key]: [
+      { why: "quota", model: "A", until: later }, { why: "rate", until },
+      { why: "restricted", by: "disabled", vendor: "Google", until: at },
+    ] } }, quotas: exhausted },
+    { rests: { [ref]: { why: "quota", rate: true, until } }, notices: { [ref + "/other"]: { why: "quota", until } } },
+    { rests: { [ref]: { why: "restricted", by: "disabled", vendor: "Google", until } } },
+    { live: { ...live, byUser: new Map([[key, { lapsed: disabled, offUntil: until }]]) } },
+    { provider: { off: true }, quotas, misses: { ["agy-cli|" + key]: [{ why: disabled, to: until }] } },
+  ]) {
+    const context = { id: "agy-cli", now, ...data }
+    const { tags, windows } = accountStatus({ ...context, login, user })
+    const dates = tags.filter(t => t.cooldown || t.timing === "reset").map(t => Date.parse(t.until)).filter(t => t > now)
+    const expected = {
+      rest: tags.some(t => !!t.cooldown),
+      quota: tags.some(t => t.cooldown === "quota") || windows.some(w => w.used === 100),
+      google: tags.some(t => t.googleDisabled),
+      labels: [...new Set(tags.map(t => t.label))],
+      pools: [...new Set(windows.map(w => w.pool).filter(Boolean))],
+      nextMetricExpiry: dates.length ? Math.min(...dates) : null,
+    }
+    assert.deepEqual(accountSummary(context, login), expected)
+    for (const pool of ["", "A", "B", "Gemini", "missing"]) {
+      const readings = windows.filter(w => w.used != null && (!pool || w.pool === pool))
+      const resetValue = Math.min(...readings.filter(w => w.resetsAt).map(w => Date.parse(w.resetsAt)))
+      const quotaValue = Math.min(...readings.map(w => 100 - w.used))
+      assert.deepEqual(accountSummary(context, login, { pool, sort: "quota" }), { ...expected, quotaValue })
+      assert.deepEqual(accountSummary(context, login, { pool, sort: "reset", status: "reset-soon" }),
+        { ...expected, resetValue, resetSoon: resetValue <= now + 3_600_000 })
+    }
+  }
+})
+
+test("summary skips display-only window fields", () => {
+  const row = { pool: "A", used: 10, get name() { assert.fail("read window name") } }
+  const span = { get span() { assert.fail("read window duration") } }
+  const quotas = { "agy-cli/a@example.com": { quota: { windows: [row] }, spans: [span] } }
+  const summary = accountSummary({ id: "agy-cli", now, quotas }, { user }, { sort: "quota" })
+  assert.equal(summary.quotaValue, 90)
 })

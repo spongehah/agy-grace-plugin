@@ -22,15 +22,37 @@ let metric = "", descending = true, loading = false, pending = false, toastTimer
 const hours = n => n % 24 === 0 ? n / 24 + "d" : n+"h"
 
 let switchingPort = false
-async function api(path, data) {
+async function api(path, data, signal, onItem) {
   if (switchingPort) throw new Error("正在切换服务端口，请稍候")
   const headers = {"X-Grace-Session":session}
   if (data) headers["Content-Type"] = "application/json"
-  const response = await fetch("api/"+path, {method:data ? "POST" : "GET", headers, body:JSON.stringify(data), redirect:"error"})
+  const response = await fetch("api/"+path, {method:data ? "POST" : "GET", headers, body:JSON.stringify(data), redirect:"error", signal})
   if (response.status === 404 && ["settings","checkport"].includes(path)) throw new Error(serviceMismatch)
+  if (onItem && response.ok) return readBatchStream(response,onItem)
   const result = await response.json().catch(() => null)
   if (!response.ok || !result) throw new Error(result?.error || "服务暂不可用，请重新打开插件")
   return result
+}
+// One authenticated POST per batch avoids the browser's per-host connection
+// limit. Each server event contains one JSON line, including partial failures.
+async function readBatchStream(response,onItem) {
+  const reader = response.body.getReader(), decoder = new TextDecoder()
+  let buffer = ""
+  try {
+    while (true) {
+      const {done,value} = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value,{stream:true})
+      const lines = buffer.split("\n")
+      buffer = lines.pop()
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue
+        const item = JSON.parse(line.slice(5))
+        if (!item.id) throw new Error(item.error || "测试未能启动")
+        onItem(item)
+      }
+    }
+  } finally { await reader.cancel().catch(() => {}) }
 }
 const serviceMismatch = "插件后台尚未更新，暂时无法配置插件。请等待进行中的请求结束，刷新整个 Magpie Web 后重试。若仍失败，请在空闲时停用再启用插件。"
 function notify(text) {
@@ -68,10 +90,15 @@ function ago(value) {
   const age = Math.max(0, Date.now() - Date.parse(value))
   return age < 60000 ? "刚刚" : age < 3600000 ? Math.floor(age/60000)+" 分钟前" : age < 86400000 ? Math.floor(age/3600000)+" 小时前" : Math.floor(age/86400000)+" 天前"
 }
-function countdown(value) {
+function countdown(value, timing) {
+  if (!value) return "恢复时间未知"
   const n = Math.ceil((Date.parse(value)-Date.now())/1000)
-  if (!n || n < 0) return "已过重置时间，待读取"
-  return (n >= 86400 ? Math.floor(n/86400)+" 天 " : "") + [n/3600%24,n/60%60,n%60].map(x => String(Math.floor(x)).padStart(2,"0")).join(":") + " 后重置"
+  if (!n || n < 0) return timing === "cooldown" ? "冷却已到期，待确认" : "已过重置时间，待读取"
+  const left = (n >= 86400 ? Math.floor(n/86400)+"天 " : "") +
+    [n/3600%24,n/60%60,n%60].map(x => String(Math.floor(x)).padStart(2,"0")).join(":")
+  if (timing === "cooldown") return left+" 后可重试"
+  if (timing === "reset") return "预计 "+left+" 后恢复"
+  return left+" 后重置"
 }
 function options(id, label, rows) {
   const select = $(id), current = select.value
@@ -174,6 +201,16 @@ function tag(t) {
   const text = [t.detail,t.model,t.until && "至 "+date(t.until)].filter(Boolean).join(" · ")
   return '<span class="tag '+esc(t.tone)+'" title="'+esc(text)+'">'+esc(t.label)+'</span>'
 }
+function recovery(t) {
+  if (!t.timing) return ""
+  const clock = t.until ? ' data-reset="'+esc(t.until)+'" data-timing="'+esc(t.timing)+'" title="'+esc(date(t.until))+'"' : ""
+  return '<span class="recovery"'+clock+'>'+countdown(t.until,t.timing)+'</span>'
+}
+function statusTag(t) {
+  if (!t.timing) return tag(t)
+  const scope = t.model ? '<span class="clip" title="'+esc(t.model)+'">'+esc(t.model)+'</span>' : ""
+  return '<span class="quota-status '+esc(t.tone)+'"><span>'+tag(t)+scope+'</span>'+recovery(t)+'</span>'
+}
 function details(a) {
   const ws = windowsOf(a).map(w => {
     const start = w.span && w.resetsAt ? date(Date.parse(w.resetsAt)-w.span*1000) : ""
@@ -190,7 +227,7 @@ function details(a) {
   return '<tr><td class="details" colspan="10"><strong>'+esc(a.user)+'</strong> · '+esc(a.plan || "未知套餐")+
     (a.until ? " · 套餐到期 "+date(a.until) : "")+" · 最近使用 "+date(a.lastUsed)+
     '<p>账号默认代理 · '+esc([a.proxy.name,a.proxy.url,a.proxy.source].filter(Boolean).join(" · "))+'</p>'+
-    a.tags.map(t => '<p>'+tag(t)+' '+esc([t.model,t.detail,t.until && "至 "+date(t.until)].filter(Boolean).join(" · "))+'</p>').join("")+
+    a.tags.map(t => '<p>'+tag(t)+' '+esc([t.model,t.detail,t.until && "至 "+date(t.until)].filter(Boolean).join(" · "))+recovery(t)+'</p>').join("")+
     '<div class="grid"><div><strong>官方额度</strong> · 更新于 '+date(a.asOf)+(ws || "<p>尚无额度窗口</p>")+'</div>'+
     '<div><div class="pair"><strong>本地网关用量</strong>'+units+'</div><table><tr><th>窗口</th><th>请求</th><th>成功</th><th>失败</th><th>输入</th><th>输出</th><th>总 Token</th><th>缓存读取</th><th>用量金额</th></tr>'+stats+'</table></div></div></td></tr>'
 }
@@ -243,7 +280,7 @@ function accountRow(a) {
     '<td><button class="expand" data-action="expand" aria-expanded="'+open+'"><span title="'+esc(a.user)+'">'+esc(a.name || a.user)+'</span></button>'+
     '<button class="copy-name" data-action="copy" title="复制账号名称" aria-label="复制账号名称"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/></svg></button>'+
     (a.name && a.name!==a.user ? '<small class="clip">'+esc(a.user)+'</small>' : "")+'<small>'+esc(a.plan || "—")+'</small></td>'+
-    '<td><div class="tags">'+a.tags.map(tag).join("")+'</div></td><td><span class="clip">'+esc(a.proxy.name)+'</span><small class="clip" title="'+esc(a.proxy.url)+'">'+esc(a.proxy.url || a.proxy.source)+'</small></td>'+
+    '<td><div class="tags">'+a.tags.map(statusTag).join("")+'</div></td><td><span class="clip">'+esc(a.proxy.name)+'</span><small class="clip" title="'+esc(a.proxy.url)+'">'+esc(a.proxy.url || a.proxy.source)+'</small></td>'+
     '<td>'+quota(a)+'</td><td>'+(u ? number(u.calls)+" 次 · "+number(u.errors)+' 失败<small>'+countWords(u.input+u.output)+' Token</small>'+costLabel(a.id,u) : "—")+'</td>'+
     '<td data-lane="'+id+'"></td><td>'+(joined ? joined.toLocaleDateString("zh-CN")+'<small>'+joined.toLocaleTimeString("zh-CN",{hour12:false})+'</small>' : "—")+'</td>'+
     '<td title="'+date(a.lastUsed)+'">'+ago(a.lastUsed)+'</td>'+
@@ -271,6 +308,7 @@ function probeCells(p) {
   let status = '<span class="muted">未测试</span>', latency = "—", location = "—"
   if (!canProbe(p)) status = '<span class="muted">请在 Magpie 中测试</span>'
   else if (result?.pending) status = '<span class="tag info">测试中…</span>'
+  else if (result?.canceled) status = '<span class="tag muted">已取消</span>'
   else if (result) {
     const label = result.ok ? '<span class="tag ok">连接成功</span>' :
       '<span class="tag bad">测试失败</span><small class="probe-error">'+esc(result.error || "未能连接")+'</small>'
@@ -310,14 +348,16 @@ function drawProbeBar() {
   $("probeRun").textContent = count ? "测试已选（"+n+"）" : "测试全部筛选结果（"+n+"）"
   $("probeRun").title = "SSH 代理需在 Magpie 网络设置中测试"
   $("probeStop").hidden = !probing
-  $("probeStop").disabled = !!probing?.stop
+  $("probeStop").disabled = !!probing?.controller.signal.aborted
   $("probeProgress").textContent = probing ?
-    (probing.stop ? "等待已发出的请求完成" : "正在测试")+" · "+probing.done+" / "+probing.total+" · 失败 "+probing.failed : ""
+    "正在测试 · "+probing.done+" / "+probing.total+" · 失败 "+probing.failed : ""
 }
 async function runProbes(items) {
   if (probing || !items.length) return
-  const job = probing = {total:items.length, done:0, failed:0, skipped:0, stop:false}
-  let next = 0
+  const controller = new AbortController()
+  const job = probing = {total:items.length, done:0, failed:0, skipped:0, controller}
+  const pending = new Map(items.map(p => [p.id,p]))
+  for (const p of items) probeResults.set(p.id,{key:p.testKey,pending:true})
   function update(p) {
     if (!proxyPage) return
     const row = [...$("rows").rows].find(r => r.dataset.proxyId === p.id)
@@ -329,37 +369,32 @@ async function runProbes(items) {
     }
     drawProbeBar()
   }
-  async function worker() {
-    while (!job.stop && next < items.length) {
-      const p = items[next++]
-      if (!state.proxies.some(current => current.id === p.id && current.testKey === p.testKey)) {
-        job.done++
-        job.skipped++
-        continue
-      }
-      const ticket = {key:p.testKey, pending:true}
-      probeResults.set(p.id,ticket)
-      update(p)
-      let result
-      try { result = await api("probe",{id:p.id,testKey:p.testKey}) }
-      catch (error) { result = {ok:false,error:error.message} }
-      job.done++
-      if (probeResults.get(p.id) !== ticket) {
-        job.skipped++
-        continue
-      }
-      if (!result.ok) job.failed++
-      probeResults.set(p.id,{...result,key:p.testKey})
-      update(p)
+  function finish(result) {
+    const p = pending.get(result.id)
+    if (!p) return
+    pending.delete(p.id)
+    if (!result.canceled) job.done++
+    if (probeResults.get(p.id)?.key !== p.testKey) {
+      job.skipped++
+      return
     }
+    if (!result.ok && !result.canceled) job.failed++
+    probeResults.set(p.id,{at:Date.now()/1000,...result,key:p.testKey})
+    update(p)
   }
   draw()
-  try { await Promise.all(Array.from({length:Math.min(3,items.length)}, worker)) }
-  finally {
+  let reason = "连接中断，未收到测试结果"
+  try {
+    const targets = items.map(({id,testKey}) => ({id,testKey}))
+    await api("probebatch",{items:targets},controller.signal,finish)
+  } catch (error) {
+    reason = error.message || reason
+  } finally {
+    for (const id of pending.keys()) finish({id,ok:false,canceled:controller.signal.aborted,error:reason})
     probing = null
     if (proxyPage) draw()
   }
-  if (items.length>1 || job.skipped) notify((job.stop ? "测试已停止 " : "测试完成 ")+job.done+" / "+job.total+" · 失败 "+job.failed+
+  if (items.length>1 || job.skipped) notify((controller.signal.aborted ? "测试已停止 " : "测试完成 ")+job.done+" / "+job.total+" · 失败 "+job.failed+
     (job.skipped ? " · 配置变更，跳过 "+job.skipped : ""))
 }
 function drawLanes() {
@@ -531,7 +566,7 @@ function edit(action, accounts) {
   const preview = '<div class="preview">'+accounts.map(a => '<div class="line"><b>'+esc(a.user)+'</b><span>'+esc(a.proxy.name)+'</span><span>'+(a.on?"已启用":"已停用")+'</span></div>').join("")+'</div>'
   if (action==="refresh") {
     dialog("批量刷新额度 · "+ids.length+" 项", preview+
-      '<label>并发数<input id="refreshConcurrency" type="number" required min="1" max="'+ids.length+'" value="'+Math.min(4,ids.length)+'"></label>'+
+      '<label>并发数<input id="refreshConcurrency" type="number" required min="1" value="'+ids.length+'"></label>'+
       '<small>并发数控制同时提交给 Magpie 的请求数。agy-cli 可能排队读取，并发过高容易超时。</small>'+
       '<p>关闭页面后任务会在后台继续运行，重启插件宿主会中断任务。</p>',
       "开始刷新", () => refreshBatch(ids))
@@ -674,8 +709,8 @@ async function readBatch() {
 }
 async function refreshBatch(ids) {
   const concurrency = $("refreshConcurrency").valueAsNumber
-  if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > ids.length) {
-    throw new Error("并发数应为 1 到 "+ids.length+" 之间的整数")
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+    throw new Error("并发数应为正整数")
   }
   try {
     const {job} = await api("refreshbatch",{ids,concurrency})
@@ -1024,7 +1059,7 @@ $("probeRun").onclick = () => runProbes(probeTargets())
 $("proxyAdd").onclick = () => editProxy()
 $("proxyDelete").onclick = () => deleteProxies(filtered.filter(p => proxySelection.has(p.id)))
 $("probeStop").onclick = () => {
-  if (probing) probing.stop = true
+  probing?.controller.abort()
   drawProbeBar()
 }
 $("upload").onclick = () => $("file").click()
@@ -1035,8 +1070,19 @@ $("file").onchange = async () => {
   try { await upload(file) } catch (e) { notify(e.message) }
   finally { $("upload").disabled = false }
 }
+let lastTick = Date.now()
 setInterval(() => {
-  if (!document.hidden) for (const t of document.querySelectorAll("[data-reset]")) t.textContent = countdown(t.dataset.reset)
+  if (document.hidden) return
+  const now = Date.now()
+  let expired = false
+  for (const t of document.querySelectorAll("[data-reset]")) {
+    const at = Date.parse(t.dataset.reset)
+    if (at > lastTick && at <= now) expired = true
+    t.textContent = countdown(t.dataset.reset,t.dataset.timing)
+  }
+  lastTick = now
+  // Clear expired readings once, without polling the vendor on each tick.
+  if (expired) draw()
 },1000)
 setInterval(poll,3000)
 setInterval(updateUsage,5000)

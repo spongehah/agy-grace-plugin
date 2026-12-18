@@ -233,15 +233,25 @@ export function createManager(store, gateway, directory) {
     if (toggle) {
       if (typeof on !== "boolean") throw problem("请选择开关状态")
       if (!on && !snap.rows.some(l => !ids.includes(l.id) && l.on && !l.lapsed)) throw problem("至少保留一个可用账号")
-      const results = []
-      // The host alone can reseat models and promote the next account correctly.
-      for (const l of chosen.sort((a, b) => Number(a.first) - Number(b.first))) {
+      async function setEnabled(l) {
         try {
           if (l.on !== on) await gateway.toggle(id, l.user, on)
-          results.push({ id: l.id, ok: true })
+          return { id: l.id, ok: true }
         } catch (err) {
-          results.push({ id: l.id, ok: false, error: err.status ? err.message : "启停失败，请刷新核对" })
+          return { id: l.id, ok: false, error: err.status ? err.message : "启停失败，请刷新核对" }
         }
+      }
+      // Turning off the primary promotes another enabled login. Let the
+      // other changes settle first so the host cannot promote a retiring row.
+      const primary = !on && chosen.find(l => l.first)
+      const results = await Promise.all(chosen.filter(l => l !== primary).map(setEnabled))
+      if (primary) {
+        const latest = await snapshot()
+        const current = latest.rows.find(l => l.id === primary.id)
+        if (latest.provider.id !== id || current?.key !== primary.key || !current.first ||
+            !latest.rows.some(l => !ids.includes(l.id) && l.on && !l.lapsed)) {
+          results.push({ id: primary.id, ok: false, error: "首选账号或可用账号已变化，请刷新核对" })
+        } else results.push(await setEnabled(current))
       }
       return { results }
     }
@@ -311,7 +321,8 @@ export function createManager(store, gateway, directory) {
     return { provider: snap.provider.id, logins: selected(snap, ids) }
   })
   const enrollment = createEnrollment(snapshot, config, assignProxy, writeProxies, gateway, store)
-  return { state, lanes, costs, usage: stats, ...refresh, ...tests, enrollment, probe: createProbe(store),
+  const probe = createProbe(store)
+  return { state, lanes, costs, usage: stats, ...refresh, ...tests, enrollment, probe, probebatch: probe.batch,
     hasAdmin: () => gateway.hasAdmin(), admin: ({ key }) => gateway.configure(key),
     saveproxy: data => editProxies(data, false), deleteproxies: data => editProxies(data, true),
     preview: data => imports(data, false), import: data => imports(data, true),

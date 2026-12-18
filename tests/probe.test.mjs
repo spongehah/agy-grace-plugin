@@ -76,11 +76,13 @@ test("an unexpected country value is never echoed", async () => {
 
 function saved(proxies, run) {
   const settings = { proxies }
+  const reads = []
   const store = { async read(name) {
     assert.equal(name, "settings.json")
+    reads.push(name)
     return { value: settings }
   } }
-  return { probe: createProbe(store, run), list: () => listProxies(settings, {}) }
+  return { probe: createProbe(store, run), list: () => listProxies(settings, {}), reads }
 }
 
 const reachable = { ok: true, ms: 80, ip: "203.0.113.42", loc: "JP" }
@@ -105,28 +107,84 @@ test("only saved targets are probed and credential edits invalidate member and g
   assert.equal(calls[1].pass, "changed")
 })
 
-test("three probes can run at once and duplicate clicks share a slot until completion", async () => {
-  const proxies = ["a", "b", "c", "d"].map(id => ({ ...proxy, id }))
-  const calls = []
-  let release
-  const pending = new Promise(resolve => { release = resolve })
-  const { list, probe } = saved(proxies, async p => {
+const drain = () => new Promise(resolve => setImmediate(resolve))
+
+test("batch probes start together from one snapshot and report in completion order", async () => {
+  const proxies = Array.from({ length: 12 }, (_, i) => ({ ...proxy, id: String(i) }))
+  const pending = new Map(), events = []
+  const { list, probe, reads } = saved(proxies, p => new Promise(resolve => pending.set(p.id, resolve)))
+  const items = list()
+  const done = probe.batch({ items }, undefined, result => events.push(result))
+  await drain()
+  assert.equal(reads.length, 1)
+  assert.equal(pending.size, items.length)
+  for (const { id } of items.reverse()) {
+    pending.get(id)(reachable)
+    await drain()
+    assert.equal(events.at(-1).id, id)
+  }
+  await done
+  assert.equal(events.length, items.length)
+  assert.ok(events.every(event => event.ok && event.at > 0))
+  assert.doesNotMatch(JSON.stringify(events), /private-|proxy\.test/)
+})
+
+test("a canceled batch stops only unshared curl jobs and emits no late results", async () => {
+  const calls = [], events = []
+  const { list, probe } = saved([proxy, { ...proxy, id: "other" }], (p, timeout, signal) =>
+    new Promise((resolve, reject) => {
+      calls.push({ signal, resolve })
+      signal.addEventListener("abort", () => reject(new Error("raw-secret")), { once: true })
+    }))
+  const items = list()
+  const controller = new AbortController()
+  const batch = probe.batch({ items }, controller.signal, row => events.push(row))
+  const single = probe(items[0])
+  await drain()
+  assert.equal(calls.length, 2)
+  controller.abort()
+  assert.deepEqual(calls.map(call => call.signal.aborted), [false, true])
+  await batch
+  calls[0].resolve(reachable)
+  assert.ok((await single).ok)
+  assert.deepEqual(events, [])
+})
+
+test("curl receives the cancellation signal and does not start for an aborted request", async () => {
+  const controller = new AbortController()
+  let count = 0, seen
+  const run = async (_, config, timeout, signal) => {
+    count++
+    seen = signal
+    controller.abort()
+    return reply()
+  }
+  failed(await testProxy(proxy, 10000, run, controller.signal))
+  failed(await testProxy(proxy, 10000, run, controller.signal))
+  assert.equal(seen, controller.signal)
+  assert.equal(count, 1)
+})
+
+test("stale and unsupported probes fail independently and raw exceptions stay private", async () => {
+  const rows = [proxy, { ...proxy, id: "ssh", url: "ssh://host" }, { ...proxy, id: "bad" }, { ...proxy, id: "ok" }]
+  const calls = [], events = []
+  const { list, probe } = saved(rows, async p => {
     calls.push(p.id)
-    if (p.id !== "d") await pending
+    if (p.id === "bad") throw new Error("raw-secret")
     return reachable
   })
-  const [a, b, c, d] = list()
-  const tasks = Promise.all([probe(a), probe(b), probe(c), probe(a)])
-  try {
-    await assert.rejects(probe(d), { status: 429 })
-    assert.deepEqual(calls, ["a", "b", "c"])
-  } finally {
-    release()
+  const items = list()
+  items[0].testKey = "stale"
+  for (const invalid of [[], [null], [items[3], items[3]]]) {
+    await assert.rejects(probe.batch({ items: invalid }, undefined, () => {}), { status: 400 })
   }
-  const results = await tasks
-  assert.deepEqual(results[0], results[3])
-  assert.ok((await probe(d)).ok)
-  assert.deepEqual(calls, ["a", "b", "c", "d"])
+  await probe.batch({ items }, undefined, event => events.push(event))
+  assert.deepEqual(calls, ["bad", "ok"])
+  assert.equal(events.length, 4)
+  for (const event of events) {
+    if (event.id === "ok") assert.ok(event.ok)
+    else failed(event)
+  }
 })
 
 test("failover skips SSH and unavailable members and only latency mode prefers a later faster proxy", async () => {
@@ -137,8 +195,11 @@ test("failover skips SSH and unavailable members and only latency mode prefers a
     { ...proxy, id: "group", members }, { ...proxy, id: "lowest", members, mode: "latency" },
   ]
   const calls = []
+  let release, testingLatency = false
+  const hold = new Promise(resolve => { release = resolve })
   const { list, probe } = saved(proxies, async p => {
     calls.push(p.id)
+    if (p.id === "down" && testingLatency) await hold
     if (p.id === "down") return { ok: false, error: "offline" }
     return { ...reachable, ms: p.id === "fast" ? 25 : 80 }
   })
@@ -147,9 +208,13 @@ test("failover skips SSH and unavailable members and only latency mode prefers a
   const ordered = await probe(rows[4])
   assert.equal(ordered.member, "Tokyo")
   assert.deepEqual(calls.splice(0), ["down", "px1"])
-  const fastest = await probe(rows[5])
+  testingLatency = true
+  const pending = probe(rows[5])
+  await drain()
+  assert.deepEqual(calls, ["down", "px1", "fast"])
+  release()
+  const fastest = await pending
   assert.equal(fastest.member, "Osaka")
   assert.equal(fastest.ms, 25)
-  assert.deepEqual(calls, ["down", "px1", "fast"])
   assert.doesNotMatch(JSON.stringify([rows, ordered, fastest]), /private-user|private-pass|raw-secret/)
 })

@@ -11,10 +11,9 @@ function chatModel(row, provider) {
 }
 
 export function connectionTests(gateway, resolve) {
-  // A long batch can outlive changes to the account pool. Recheck the pin
-  // before each billed request rather than trusting the dialog's snapshot.
-  async function catalog(provider, logins) {
-    const accounts = gatewayLogins(provider, await gateway.accounts(provider))
+  // Resolve all pins again at dispatch, independently of the model picker.
+  async function catalog(provider, logins, signal) {
+    const accounts = gatewayLogins(provider, await gateway.accounts(provider, true, signal))
     const rows = new Map()
     for (const { key } of logins) {
       const row = accounts.get(key)
@@ -45,16 +44,44 @@ export function connectionTests(gateway, resolve) {
     return { models: [...choices.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)) }
   }
 
-  async function testaccount({ id, model, effort = "", prompt = "Hi" }) {
-    if (typeof prompt !== "string" || prompt.length > 8192) throw problem("提示词最多 8192 个字符")
-    const { provider, logins } = await resolve([id])
-    const account = (await catalog(provider, logins)).get(logins[0].key)
+  function send(provider, account, { model, effort = "", prompt = "Hi" }, signal) {
+    if (signal?.aborted) throw problem("测试已取消", 499)
     if (!account) throw problem("网关未能唯一匹配此账号，请刷新列表", 409)
     const choice = account.models.get(model)
     if (!choice) throw problem("该账号不提供所选模型")
     if (effort !== "" && !choice.efforts.includes(effort)) throw problem("模型不支持所选思考强度")
-    return gateway.chat(provider, account.pin, choice.id, effort, prompt.trim() || "Hi")
+    return gateway.chat(provider, account.pin, choice.id, effort, prompt.trim() || "Hi", signal)
   }
 
-  return { testmodels, testaccount }
+  async function testaccounts(body, signal, emit) {
+    const { ids, prompt = "Hi" } = body
+    if (typeof prompt !== "string" || prompt.length > 8192) throw problem("提示词最多 8192 个字符")
+    const { provider, logins } = await resolve(ids)
+    let rows
+    try {
+      if (!signal?.aborted) rows = await catalog(provider, logins, signal)
+    } catch (error) {
+      if (!signal?.aborted) throw error
+    }
+    await Promise.all(logins.map(async login => {
+      let result
+      try {
+        result = await send(provider, rows?.get(login.key), body, signal)
+      } catch (error) {
+        const status = signal?.aborted ? 499 : error?.status || 502
+        const message = status === 499 ? "测试已取消" : error?.status ? error.message : "测试未成功"
+        result = { ok: false, status, error: message }
+      }
+      emit({ id: login.id, ...result })
+    }))
+  }
+
+  async function testaccount(body, signal) {
+    let result
+    await testaccounts({ ...body, ids: [body.id] }, signal, ({ id, ...item }) => { result = item })
+    if (!result.ok) throw problem(result.error, result.status)
+    return result
+  }
+
+  return { testmodels, testaccount, testaccounts }
 }

@@ -6,7 +6,8 @@ import { checkPort, serviceProof } from "./core/port.mjs"
 
 const routes = new Set(["GET state", "GET lanes", "GET usage", "GET costs", "GET onboarding", "POST onboarding", "POST proxy", "POST probe", "POST preview", "POST import",
   "POST toggle", "POST refresh", "POST admin", "POST testmodels", "POST testaccount", "POST saveproxy", "POST deleteproxies",
-  "GET settings", "POST settings", "POST checkport", "POST refreshbatch", "GET refreshbatch", "POST stoprefresh", "POST dismissrefresh"])
+  "GET settings", "POST settings", "POST checkport", "POST refreshbatch", "GET refreshbatch", "POST stoprefresh", "POST dismissrefresh",
+  "POST testaccounts", "POST probebatch"])
 const types = { "index.html": "text/html", "app.css": "text/css", "app.js": "text/javascript", "account-test.js": "text/javascript",
   "port.js": "text/javascript", "settings.js": "text/javascript" }
 // Pin the UI to this loaded handler even if Git updates its files in place.
@@ -14,6 +15,29 @@ const files = new Map(Object.entries(types).map(([name, type]) => [
   "/" + (name === "index.html" ? "" : name),
   { type, body: readFileSync(new URL("./static/" + name, import.meta.url)) },
 ]))
+
+// The page proxy forwards event streams immediately. Abort the upstream
+// work both on a disconnected request and when the response is canceled.
+function streamTests(req, headers, run, body) {
+  const stop = new AbortController()
+  const signal = AbortSignal.any([req.signal, stop.signal])
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream({
+    start(controller) {
+      const emit = item => {
+        if (!signal.aborted) controller.enqueue(encoder.encode("data: " + JSON.stringify(item) + "\n\n"))
+      }
+      controller.enqueue(encoder.encode(": start\n\n"))
+      run(body, signal, emit).catch(error => {
+        emit({ error: error?.status ? error.message : "测试未能完成，请核对服务状态" })
+      }).finally(() => {
+        if (!stop.signal.aborted) controller.close()
+      })
+    },
+    cancel() { stop.abort() },
+  })
+  return new Response(stream, { headers: { ...headers, "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" } })
+}
 
 export function handler(manager, session, port, external = createExternalAPI(manager.enrollment, { port, sessionKey: session })) {
   const proof = serviceProof(session, port)
@@ -63,6 +87,8 @@ export function handler(manager, session, port, external = createExternalAPI(man
         if (!body || typeof body !== "object" || Array.isArray(body)) throw problem("请求格式错误")
       }
       if (op === "settings" && !body) return json(await settings())
+      if (op === "testaccounts" || op === "probebatch") return streamTests(req, headers, manager[op], body)
+      if (op === "testaccount" || op === "probe") return json(await manager[op](body, req.signal))
       const write = ["proxy", "import", "toggle", "admin", "saveproxy", "deleteproxies", "settings", "onboarding", "checkport"].includes(op)
       if (write && writing) throw problem("另一项操作尚未完成，请刷新后重试", 409)
       if (write) writing = true

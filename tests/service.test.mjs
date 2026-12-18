@@ -163,6 +163,25 @@ test("account operations are scoped and keep the last active login", () => fixtu
   assert.deepEqual(calls, [["agy-cli", "B@x"], ["agy-cli", "A@x", false]])
 }))
 
+test("toggles run together while primary promotion waits for the other changes", () => fixture(async ({ manager, gateway }) => {
+  const { revision } = await manager.state()
+  const seen = []
+  let release
+  const held = new Promise(resolve => { release = resolve })
+  gateway.toggle = async (_, user) => {
+    seen.push(user)
+    await held
+  }
+  const result = manager.toggle({ revision, ids: ["0", "1", "2", "3"], on: false })
+  const deadline = Date.now() + 1000
+  while (seen.length < 3 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5))
+  const concurrent = seen.slice()
+  release()
+  assert.ok((await result).results.every(r => r.ok))
+  assert.deepEqual(concurrent, ["B@x", "2@x", "3@x"])
+  assert.equal(seen.at(-1), "A@x")
+}, 5))
+
 test("quota refresh reports only the selected account's newer reading", () => fixture(async ({ manager, gateway, save }) => {
   const reading = at => ({ at, quota: { windows: [{ name: "5 hours", used: 0 }] } })
   const old = reading("2026-12-17T09:00:00Z")
@@ -220,7 +239,7 @@ async function heldBatch({ manager, gateway, calls }, options, inspect, answer =
   try {
     assert.equal(typeof job.id, "string")
     assert.ok(job.id && job.running && !job.stopping)
-    assert.equal(job.concurrency, options.concurrency ?? Math.min(4, options.ids.length))
+    assert.equal(job.concurrency, Math.min(options.concurrency ?? options.ids.length, options.ids.length))
     const active = await waitForBatch(manager, () => calls.length >= job.concurrency)
     assert.equal(active.id, job.id)
     assert.equal(calls.length, job.concurrency)
@@ -309,14 +328,14 @@ test("quota workers recheck the queued identity and isolate and redact failures"
   assert.doesNotMatch(JSON.stringify(finished), /private-|hidden|replacement@x/)
 }, 8))
 
-test("quota concurrency defaults to four and supports the whole selection above 32", () => fixture(async context => {
+test("quota concurrency defaults to all selected and never creates surplus workers", () => fixture(async context => {
   const { manager, calls } = context
   const ids = batchIDs(40)
-  for (const concurrency of [0, -1, 1.5, "2", ids.length + 1]) {
+  for (const concurrency of [0, -1, 1.5, "2"]) {
     await assert.rejects(manager.refreshbatch({ ids, concurrency }), { status: 400 })
   }
   assert.equal(calls.length, 0)
-  for (const options of [{ ids: ids.slice(0, 2) }, { ids }, { ids, concurrency: 40 }]) {
+  for (const options of [{ ids: ids.slice(0, 2) }, { ids }, { ids, concurrency: 1000 }]) {
     calls.length = 0
     const finished = await heldBatch(context, options)
     assert.equal(new Set(calls).size, options.ids.length)

@@ -63,13 +63,17 @@ function restTag(rest, now) {
     // Magpie retains a notice without a vendor deadline for up to 35 days.
     if (until ? Date.parse(until) <= now : !(Date.parse(rest.at) > now - 35 * 86400000)) return
     if (!rate && rest.why !== "quota") return
-    return { label: rate ? "曾限流" : "曾耗尽配额", tone: "info", detail: "历史通知，当前冷却状态以网关为准", ...scope }
+    return { label: rate ? "曾限流" : "曾耗尽配额", tone: "info", detail: "历史通知，当前冷却状态以网关为准",
+      ...(!rate && until && { timing: "notice" }), ...scope }
   }
   if (!(Date.parse(until) > now)) return
   if (rest.why === "restricted" && rest.by === "disabled" && rest.vendor === "Google") {
     return { label: "Google 已停用", tone: "bad", detail: "Google 已停用此账号的 Antigravity 服务。时间为 Magpie 的重试期限。", ...scope }
   }
   const label = rate ? "限流" : restLabels.get(rest.why) || (model ? "模型冷却" : "冷却中")
+  if (rest.why === "quota" && !rate) {
+    return { label, tone: "warn", timing: "cooldown", detail: "网关冷却结束后可重试", ...scope }
+  }
   return { label, tone: "warn", ...scope }
 }
 
@@ -169,13 +173,19 @@ export function accountStatus({ id, user, login, provider, rests, notices, quota
   } else if (!windows.length) {
     tags.push({ label: "未读取配额", tone: "muted" })
   }
-  // One exhausted shared pool need not affect other models.
+  // A pool needs every exhausted window to reset. If any deadline is
+  // unknown, the first known reset would promise recovery too early.
+  const exhausted = new Map()
   for (const w of windows) {
     if (w.used !== 100) continue
     const model = w.pool || w.model || ""
-    if (!tags.some(t => t.label === "配额耗尽" && (!t.model || t.model === model))) {
-      tags.push({ label: "配额耗尽", tone: "warn", model, until: w.resetsAt, detail: "额度窗口已用尽" })
-    }
+    const previous = exhausted.get(model)
+    if (previous === null) continue
+    if (!previous || !w.resetsAt || Date.parse(w.resetsAt) > Date.parse(previous)) exhausted.set(model, w.resetsAt)
+  }
+  for (const [model, until] of exhausted) {
+    if (tags.some(t => t.timing === "cooldown" && (t.model || "") === model && t.until === until)) continue
+    tags.push({ label: "配额耗尽", tone: "warn", timing: "reset", model, until, detail: "额度窗口已用尽" })
   }
   if (windows.some(w => w.stale)) tags.push({ label: "配额待更新", tone: "muted" })
   if (live && current?.on && windows.some(w => w.used != null) && tags.every(t => t.tone === "ok" || t.tone === "info")) {

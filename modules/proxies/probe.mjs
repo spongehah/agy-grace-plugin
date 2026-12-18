@@ -6,11 +6,11 @@ const fail = error => ({ ok: false, error })
 
 // curl reads the proxy (including its credentials) only from stdin. Do not
 // inherit a bypass list, login shell, global proxy or Magpie gateway key.
-function runCurl(args, config, timeout) {
+function runCurl(args, config, timeout, signal) {
   return new Promise(resolve => {
     const child = execFile("curl", args, {
       env: { PATH: "/usr/local/bin:/usr/bin:/bin", LC_ALL: "C" },
-      encoding: "utf8", timeout: timeout + 500, killSignal: "SIGKILL", maxBuffer: 32768,
+      encoding: "utf8", signal, timeout: timeout + 500, killSignal: "SIGKILL", maxBuffer: 32768,
     }, (error, stdout) => {
       resolve({ code: error ? (error.killed ? 28 : error.code ?? -1) : 0, stdout })
     })
@@ -47,7 +47,8 @@ function failure(code, http) {
   return fail("无法通过该代理访问测试地址")
 }
 
-export async function testProxy(proxy, timeout = 10000, run = runCurl) {
+export async function testProxy(proxy, timeout = 10000, run = runCurl, signal) {
+  if (signal?.aborted) return fail("测试已停止")
   let addr
   try { addr = connection(proxy) } catch { /* Never expose a URL parsing error. */ }
   if (!addr) return fail("代理配置无效或协议不受支持")
@@ -55,7 +56,8 @@ export async function testProxy(proxy, timeout = 10000, run = runCurl) {
     // -q must come first to disable .curlrc. No redirects or direct retries.
     const args = ["-q", "--silent", "--config", "-", "--noproxy", "", "--max-time", String(timeout / 1000),
       "--max-filesize", "16384", "--write-out", "\\n%{json}", trace]
-    const { code, stdout } = await run(args, 'proxy = "' + addr + '"\n', timeout)
+    const { code, stdout } = await run(args, 'proxy = "' + addr + '"\n', timeout, signal)
+    if (signal?.aborted) return fail("测试已停止")
     const end = stdout.lastIndexOf("\n")
     let info
     try { info = JSON.parse(stdout.slice(end + 1)) } catch { return failure(code) }

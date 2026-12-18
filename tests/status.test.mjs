@@ -111,3 +111,41 @@ test("distinguishes vendor disablement and exhaustion of one shared pool", () =>
   assert.equal(exhausted.model, "Gemini")
   assert.equal(exhausted.until, until)
 })
+
+test("only active quota cooldowns and dated quota notices have countdowns", () => {
+  const live = { accountRests: { "a@example.com": [
+    { why: "quota", model: "gemini", until: "2026-12-17T19:00:00+08:00" },
+    { why: "quota", model: "claude", notice: true, at, until },
+    { why: "quota", model: "unknown", notice: true, at },
+    { why: "quota", model: "expired", until: at },
+    { why: "quota", model: "expired-notice", notice: true, at, until: at },
+    { why: "quota", rate: true, until },
+    { why: "verify", until },
+  ] } }
+  const { tags } = status({ live })
+  assert.deepEqual(tags.filter(t => t.timing).map(t => [t.label, t.model, t.timing, t.until]), [
+    ["配额耗尽", "gemini", "cooldown", until], ["曾耗尽配额", "claude", "notice", until],
+  ])
+  assert.ok(tags.some(t => t.model === "unknown" && t.label === "曾耗尽配额"))
+  assert.ok(!tags.some(t => t.model?.startsWith("expired")))
+})
+
+test("exhaustion lasts to the latest known reset per scope unless any exhausted window lacks a reset", () => {
+  const later = "2026-12-20T10:00:00.000Z"
+  const windows = [
+    { pool: "Gemini", used: 100, resetsAt: until },
+    { pool: "Gemini", used: 100, resetsAt: later },
+    { pool: "Claude", used: 100, resetsAt: until },
+    { pool: "Claude", used: 100 },
+    { model: "other", used: 100, resetsAt: until },
+    { model: "other", used: 95, resetsAt: later },
+    { pool: "expired", used: 100, resetsAt: at },
+  ]
+  for (const rows of [windows, [...windows].reverse()]) {
+    const { tags } = status({ quotas: { "agy-cli/a@example.com": { at, quota: { windows: rows } } } })
+    const exhausted = tags.filter(t => t.label === "配额耗尽")
+    assert.equal(exhausted.length, 3)
+    assert.ok(exhausted.every(t => t.timing === "reset"))
+    assert.deepEqual(Object.fromEntries(exhausted.map(t => [t.model, t.until])), { Gemini: later, Claude: null, other: until })
+  }
+})

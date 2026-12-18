@@ -160,42 +160,103 @@ export function deleteProxies(settings, providers, ids) {
 
 // The gateway's live group health is private. Check actual members instead
 // of using the legacy address copied from the group's first member.
-async function probeSaved(proxy, byID, test) {
-  if (!proxy.members?.length) return test(proxy)
+async function probeSaved(proxy, byID, test, signal) {
+  async function check(member, timeout = 10000) {
+    try { return await test(member, timeout, signal) }
+    catch { return { ok: false, error: '代理测试失败' } }
+  }
+  if (!proxy.members?.length) return check(proxy)
   const members = [...new Set(proxy.members)].map(id => byID.get(id))
     .filter(p => p && !p.members?.length && !/^ssh:/i.test(p.url))
   if (!members.length) return { ok: false, error: '无可测试的成员，请在 Magpie 中测试' }
-  const deadline = Date.now() + 10000
   let best
-  for (const [index, member] of members.entries()) {
-    const left = deadline - Date.now()
-    if (left <= 0) break
-    const budget = Math.min(left, Math.max(1000, Math.floor(left / (members.length - index))))
-    const result = await test(member, budget)
-    if (!result.ok) continue
-    if (!best || result.ms < best.ms) best = { ...result, member: member.name }
-    if (proxy.mode !== 'latency') break
+  if (proxy.mode === 'latency') {
+    // Measure together, breaking equal latencies in the configured order.
+    const results = await Promise.all(members.map(member => check(member)))
+    for (const [index, result] of results.entries()) {
+      if (result.ok && (!best || result.ms < best.ms)) best = { ...result, member: members[index].name }
+    }
+  } else {
+    const deadline = Date.now() + 10000
+    for (const [index, member] of members.entries()) {
+      const left = deadline - Date.now()
+      if (left <= 0 || signal.aborted) break
+      const budget = Math.min(left, Math.max(1000, Math.floor(left / (members.length - index))))
+      const result = await check(member, budget)
+      if (result.ok) return { ...result, member: member.name }
+    }
   }
   return best ?? { ok: false, error: '测试时间内没有可连接的成员' }
 }
 
-export function createProbe(store, test = testProxy) {
+export function createProbe(store, test = (proxy, timeout, signal) => testProxy(proxy, timeout, undefined, signal)) {
   const pending = new Map()
-  return async ({ id, testKey: key }) => {
-    const settings = (await store.read('settings.json')).value
-    const byID = new Map(savedProxies(settings).map(p => [p.id, p]))
+  function acquire({ id, testKey: key }, byID) {
     const proxy = byID.get(id)
     if (!proxy || key !== testKey(proxy, byID)) throw problem('代理已变更，请刷新列表后重试', 409)
     if (!proxy.members?.length && /^ssh:/i.test(proxy.url)) throw problem('请在 Magpie 中测试 SSH 代理')
-    // Coalesce the same click across tabs and cap subprocesses across batches.
-    if (pending.has(key)) return pending.get(key)
-    if (pending.size >= 3) throw problem('已有 3 项测试进行中，请稍后重试', 429)
-    const task = probeSaved(proxy, byID, test)
-      .then(result => ({ ...result, at: Math.floor(Date.now() / 1000) }))
-      .finally(() => pending.delete(key))
-    pending.set(key, task)
-    return task
+    let entry = pending.get(key)
+    if (!entry) {
+      entry = { key, users: 0, controller: new AbortController() }
+      entry.task = probeSaved(proxy, byID, test, entry.controller.signal)
+        .then(result => ({ ...result, at: Math.floor(Date.now() / 1000) }))
+        .finally(() => { if (pending.get(key) === entry) pending.delete(key) })
+      pending.set(key, entry)
+    }
+    entry.users++
+    return entry
   }
+
+  async function run(items, signal, emit) {
+    if (!Array.isArray(items) || !items.length || items.some(p => typeof p?.id !== 'string' || !p.id) ||
+        new Set(items.map(p => p.id)).size !== items.length) throw problem('请选择有效且不重复的代理')
+    const settings = (await store.read('settings.json')).value
+    const byID = new Map(savedProxies(settings).map(p => [p.id, p]))
+    const entries = []
+    let stopped = false, finish
+    const canceled = new Promise(resolve => { finish = resolve })
+    // One abort listener per request. A shared curl belongs to every tab
+    // still watching it, including a single probe outside this batch.
+    function stop() {
+      if (stopped) return
+      stopped = true
+      for (const entry of entries) {
+        if (--entry.users || pending.get(entry.key) !== entry) continue
+        pending.delete(entry.key)
+        entry.controller.abort()
+      }
+      finish()
+    }
+    signal?.addEventListener('abort', stop, { once: true })
+    try {
+      if (signal?.aborted) stop()
+      const tasks = items.map(async item => {
+        if (stopped) return
+        let result
+        try {
+          const entry = acquire(item, byID)
+          entries.push(entry)
+          result = await entry.task
+        } catch (err) {
+          if (!emit) throw err
+          result = { ok: false, error: err.status ? err.message : '代理测试失败' }
+        }
+        if (!stopped) return emit ? emit({ id: item.id, ...result }) : result
+      })
+      const results = await Promise.race([Promise.all(tasks), canceled])
+      if (!emit) {
+        if (stopped) throw problem('测试已停止', 499)
+        return results[0]
+      }
+    } finally {
+      signal?.removeEventListener('abort', stop)
+      stop()
+    }
+  }
+
+  const probe = (body, signal) => run([body], signal)
+  probe.batch = (body, signal, emit) => run(body?.items, signal, emit)
+  return probe
 }
 
 function parseRow(item, row) {

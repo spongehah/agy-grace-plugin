@@ -105,6 +105,13 @@ td .expand[aria-expanded=true]::before { content:"▾" }
 .tag.warn { color:var(--warn) }
 .tag.info { color:var(--info) }
 .tag.ok { color:var(--accent) }
+.tags:has(.quota-status) { min-width:165px; max-width:165px }
+.quota-status { flex-basis:100%; min-width:0; color:var(--warn) }
+.quota-status.info { color:var(--info) }
+.quota-status > span:first-child { display:flex; align-items:center; gap:5px; white-space:nowrap }
+.quota-status .clip { font-size:12px; color:var(--soft) }
+.recovery { display:block; margin-top:2px; font-size:12px; white-space:nowrap }
+.details .recovery { display:inline-block; margin-left:8px; color:var(--soft) }
 .meter { font-size:12px; display:grid; grid-template-columns:42px 66px 42px; align-items:center; gap:4px }
 .windows { display:grid; grid-template-columns:repeat(2,78px); gap:5px 13px; margin-bottom:5px }
 .windows .meter { grid-template-columns:32px 42px; row-gap:2px }

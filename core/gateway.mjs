@@ -5,6 +5,10 @@ import { join } from "node:path"
 import { periods } from "./periods.mjs"
 
 export const problem = (message, status = 400) => Object.assign(new Error(message), { status })
+function deadline(ms, signal) {
+  const timeout = AbortSignal.timeout(ms)
+  return signal ? AbortSignal.any([signal, timeout]) : timeout
+}
 const validKey = key => /^[!-~]{1,4095}$/.test(key)
 
 async function checkDirectory(directory) {
@@ -70,7 +74,7 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
   const root = "http://127.0.0.1:" + port + "/v1/"
   const base = root + "magpie/"
   const localKey = () => process.env.MAGPIE_LOCAL_KEY || process.env.MAGPIE_KEY
-  async function call(route, body, suppliedKey, timeout = route.startsWith("quotas/") ? 40000 : 10000) {
+  async function call(route, body, suppliedKey, timeout = route.startsWith("quotas/") ? 40000 : 10000, signal) {
     const admin = route.startsWith("admin/")
     const key = admin ? suppliedKey ?? await getKey() : localKey()
     if (admin && !key) throw problem("本机管理密钥缺失或权限不正确", 403)
@@ -80,9 +84,10 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
     try {
       response = await request(base + route, {
         method: body ? "POST" : "GET", headers, redirect: "error", proxy: null,
-        body: body && JSON.stringify(body), signal: AbortSignal.timeout(timeout),
+        body: body && JSON.stringify(body), signal: deadline(timeout, signal),
       })
     } catch {
+      if (signal?.aborted) throw problem("测试已取消", 499)
       throw problem("Magpie 网关未响应，请刷新后核实", 503)
     }
     if (!response.ok) throw problem([401, 403].includes(response.status) ? "网关密钥无效或权限不足" : "网关未完成操作，请刷新后检查账号状态", 502)
@@ -104,14 +109,14 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
       const state = await call("admin/providers")
       return state.providers.find(p => p.id === id && p.account?.builtin === "agy-cli") ?? null
     },
-    async accounts(id, withModels = true) {
+    async accounts(id, withModels = true, signal) {
       const route = "accounts?provider=" + encodeURIComponent(id)
       // Keep optional pin lookups short and avoid building the model catalog.
-      const result = withModels ? await call(route + "&models=full") : await call(route, undefined, undefined, 3000)
+      const result = await call(route + (withModels ? "&models=full" : ""), undefined, undefined, withModels ? 10000 : 3000, signal)
       if (!Array.isArray(result?.data)) throw problem("网关未返回账号模型列表", 502)
       return result.data
     },
-    async chat(provider, pin, model, effort, prompt) {
+    async chat(provider, pin, model, effort, prompt, signal) {
       // A stable pin restricts routing to this account even on a failed call.
       const headers = {
         "Content-Type": "application/json",
@@ -128,11 +133,12 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
       try {
         response = await request(root + "chat/completions", {
           method: "POST", headers, body: JSON.stringify(body), redirect: "error", proxy: null,
-          signal: AbortSignal.timeout(80000),
+          signal: deadline(80000, signal),
         })
         if (response.ok) data = await response.json()
         else await response.body?.cancel()
       } catch (err) {
+        if (signal?.aborted) throw problem("测试已取消", 499)
         if (err.name === "TimeoutError" || err.name === "AbortError") throw problem("测试超时，请稍后重试", 504)
         throw problem("无法读取网关回复，请检查连接", 502)
       }

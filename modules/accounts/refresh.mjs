@@ -39,10 +39,9 @@ export function quotaRefresh(resolve, read, now = Date.now) {
     if (job?.running) throw problem("已有批量刷新任务正在进行", 409)
     const { ids } = body
     if (!Array.isArray(ids) || !ids.length) throw problem("请选择账号")
-    const { concurrency = Math.min(4, ids.length) } = body
-    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > ids.length) {
-      throw problem("并发数须为 1 到所选账号数之间的整数")
-    }
+    const { concurrency: requested = ids.length } = body
+    if (!Number.isSafeInteger(requested) || requested < 1) throw problem("并发数须为正整数")
+    const concurrency = Math.min(requested, ids.length)
     const { provider, logins } = await resolve(ids)
     // Another tab may have started a refresh during the asynchronous lookup.
     if (job?.running || ids.some(id => reserved.has(id))) throw conflict()

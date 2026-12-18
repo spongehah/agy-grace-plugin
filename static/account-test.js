@@ -23,7 +23,7 @@ async function testAccounts(accounts, previous = {}) {
   const choices = models.map(m => '<option value="'+esc(m.id)+'">'+esc(m.name || m.id)+' · '+number(m.count)+' / '+ids.length+' 个账号支持</option>').join("")
   dialog(title,
     '<p><strong class="tag warn">真实请求，会消耗额度，可能产生费用</strong></p>'+
-    '<p>逐个向所选账号发送一次测试请求。已停用的账号也可能收到请求，测试不会改变账号开关。</p>'+
+    '<p>同时向每个所选账号发送一次测试请求。已停用的账号也可能收到请求，测试不会改变账号开关。</p>'+
     (ids.length > 1 ? '<details><summary>查看所选账号</summary><div class="preview">'+preview+'</div></details>' : preview)+
     '<p><label>模型<select id="testModel">'+choices+'</select></label><small id="testModelInfo"></small></p>'+
     '<p><label>思考强度<select id="testEffort"></select></label></p>'+
@@ -50,47 +50,65 @@ async function testAccounts(accounts, previous = {}) {
   async function run(data) {
     $("commit").hidden = true
     $("body").innerHTML = '<b>'+esc(data.model)+'</b> · '+esc(data.effort || "模型默认")+
-      '<p id="testProgress" role="status"></p><div class="preview" id="testResults" role="log" aria-label="测试结果" tabindex="0"></div>'+
-      '<div class="bar" id="testActions"><button id="stopTest">当前账号完成后停止</button></div>'
+      '<div class="bar"><span id="testProgress" role="status"></span><span class="spacer"></span><button id="stopTest" class="danger">取消测试（Esc）</button></div>'+
+      '<div class="preview" id="testResults" role="log" aria-label="测试结果" tabindex="0"></div><div class="bar" id="testActions"></div>'
     const progress = $("testProgress"), results = $("testResults"), stop = $("stopTest")
-    const failed = []
-    let stopped = false, done = 0
-    stop.hidden = ids.length === 1
-    stop.onclick = () => {
-      stopped = true
-      stop.disabled = true
-      stop.textContent = "正在等待当前账号完成…"
+    const controller = new AbortController()
+    const pending = new Map(accounts.map(a => [a.id,a]))
+    const failed = [], canceled = []
+    function updateProgress() {
+      const done = ids.length-pending.size
+      progress.textContent = "已完成 "+done+" / "+ids.length+" · 成功 "+(done-failed.length-canceled.length)+
+        " · 失败 "+failed.length+" · 已取消 "+canceled.length
     }
-    // Never schedule the next billed call until the previous one finishes.
-    for (const a of accounts) {
-      if (stopped || !modal.open || !results.isConnected) break
-      progress.textContent = "正在测试 "+(done+1)+" / "+ids.length+" · "+name(a)
-      stop.disabled = done+1 === ids.length
+    function stopTesting(event) {
+      event.preventDefault()
+      stop.disabled = true
+      controller.abort()
+    }
+    stop.onclick = stopTesting
+    modal.addEventListener("cancel",stopTesting)
+    stop.focus()
+    updateProgress()
+
+    // Results can arrive out of order. Keep completed replies when the rest are canceled.
+    function finish(result) {
+      const a = pending.get(result.id)
+      if (!a) return
+      pending.delete(a.id)
       const line = document.createElement("article")
-      const start = performance.now()
-      try {
-        const result = await api("testaccount", {id:a.id, ...data})
-        if (!result.ok) throw new Error(result.error || "测试未成功")
+      if (result.ok) {
         line.innerHTML = '<span class="tag ok">成功</span> <b>'+esc(name(a))+'</b>'+
           '<small>'+esc(result.model)+' · '+number(result.ms)+' ms · 输入 '+number(result.input)+' / 输出 '+number(result.output)+' Token</small>'+
           '<p>'+esc(result.text || "未返回文本")+'</p>'
-      } catch (e) {
+      } else if (result.status === 499) {
+        canceled.push(a)
+        line.innerHTML = '<span class="tag muted">499 已取消</span> <b>'+esc(name(a))+'</b>'
+      } else {
         failed.push(a)
-        line.innerHTML = '<span class="tag bad">失败</span> <b>'+esc(name(a))+'</b>'+
-          '<small>'+esc(data.model)+' · '+number(Math.round(performance.now()-start))+' ms</small>'+
-          '<p class="danger">'+esc(e.message)+'</p>'
+        const code = Number.isInteger(result.status) ? result.status+" " : ""
+        line.innerHTML = '<span class="tag bad">'+code+'失败</span> <b>'+esc(name(a))+'</b>'+
+          '<p class="danger">'+esc(result.error || "测试未成功")+'</p>'
       }
-      done++
       results.append(line)
-      // Leave the beginning of a long reply in view, including the account it came from.
-      results.scrollTop = results.scrollHeight - line.offsetHeight
+      updateProgress()
+    }
+    let reason = "测试连接中断，未收到此账号的结果"
+    try {
+      await api("testaccounts",{ids,...data},controller.signal,result => {
+        if (!controller.signal.aborted) finish(result)
+      })
+    } catch (e) {
+      reason = e.message || reason
+    } finally {
+      modal.removeEventListener("cancel",stopTesting)
+      stop.remove()
     }
     if (!modal.open || !results.isConnected) return
-    const left = ids.length-done
-    $("title").textContent = left ? "已停止测试" : "测试完成"
-    progress.textContent = "成功 "+(done-failed.length)+" · 失败 "+failed.length+(left ? " · 未执行 "+left : "")
+    // The aborted stream cannot deliver the server's remaining cancellation replies.
+    for (const id of pending.keys()) finish({id,ok:false,status:controller.signal.aborted ? 499 : undefined,error:reason})
+    $("title").textContent = controller.signal.aborted ? "测试已停止" : "测试完成"
     $("close").textContent = "关闭"
-    stop.remove()
     // Retry always returns to the editable form, with a fresh catalog and explicit confirmation.
     const retry = (label, rows) => {
       const button = document.createElement("button")
@@ -99,7 +117,7 @@ async function testAccounts(accounts, previous = {}) {
       $("testActions").append(button)
     }
     if (failed.length && failed.length < ids.length) retry("重试失败项", failed)
-    if (left) retry("继续未执行项", accounts.slice(done))
+    if (canceled.length && canceled.length < ids.length) retry("重试已取消项", canceled)
     retry(ids.length > 1 ? "调整并重试全部" : "调整并重试", accounts)
     reload()
   }

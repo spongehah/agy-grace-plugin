@@ -11,10 +11,16 @@ export function groupedRead(load) {
   })
 }
 
-export function quotaRefresh(resolve, read) {
+export function quotaRefresh(resolve, read, now = Date.now) {
   const reserved = new Set()
-  let job
-  const status = () => ({ job: job ? { ...job, items: job.items.map(item => ({ ...item })) } : null })
+  let job, hideAt
+  function status() {
+    // Use the server's remaining time so reopening the page cannot restart
+    // the countdown, even when the browser's clock differs from the host.
+    const hideInMs = job && !job.running ? hideAt - now() : undefined
+    if (hideInMs !== undefined && hideInMs <= 0) job = null
+    return { job: job ? { ...job, hideInMs, items: job.items.map(item => ({ ...item })) } : null }
+  }
   const conflict = () => problem("所选账号正在刷新，请稍后重试", 409)
 
   async function refresh({ id }) {
@@ -69,6 +75,7 @@ export function quotaRefresh(resolve, read) {
     }
     void Promise.all(Array.from({ length: concurrency }, worker)).then(() => {
       batch.running = batch.stopping = false
+      hideAt = now() + 5 * 60_000
     })
     return status()
   }
@@ -85,5 +92,12 @@ export function quotaRefresh(resolve, read) {
     }
     return status()
   }
-  return { refresh, refreshbatch, stoprefresh }
+
+  async function dismissrefresh({ id }) {
+    // A stale tab must never dismiss a newer batch or stop a running one.
+    if (!job || job.id !== id || job.running) throw problem("请确认当前刷新任务已结束", 409)
+    job = null
+    return status()
+  }
+  return { refresh, refreshbatch, stoprefresh, dismissrefresh }
 }

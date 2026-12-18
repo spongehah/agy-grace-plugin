@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { createGateway } from "../core/gateway.mjs"
 import { createStore } from "../core/storage.mjs"
 import { createManager } from "../modules/accounts/service.mjs"
+import { quotaRefresh } from "../modules/accounts/refresh.mjs"
 import { handler } from "../server.mjs"
 
 const linux = process.platform === "linux" && globalThis.Bun ? test : test.skip
@@ -249,8 +250,39 @@ test("quota batches reject competing refreshes and stop only work still queued",
   for (const item of finished.items) {
     assert.equal(item.outcome, calls.includes(item.user) ? "unchanged" : "skipped")
   }
-  assert.deepEqual((await manager.refreshbatch()).job, finished)
+  const { job } = await manager.refreshbatch()
+  assert.equal(job.id, finished.id)
+  assert.deepEqual(job.items, finished.items)
 }, 8))
+
+const resolveLogin = async () => ({ provider: "agy-cli", logins: [{ id: "a", user: "a@x" }] })
+
+test("the five-minute quota result lifetime starts at completion and polling does not extend it", async () => {
+  let now = 1000, finish
+  const pending = new Promise(resolve => { finish = resolve })
+  const manager = quotaRefresh(resolveLogin, () => pending, () => now)
+  const { job } = await manager.refreshbatch({ ids: ["a"] })
+  now += 600_000
+  assert.equal((await manager.refreshbatch()).job.running, true)
+  await assert.rejects(manager.dismissrefresh({ id: job.id }), { status: 409 })
+  finish({ outcome: "updated" })
+  const completed = await waitForBatch(manager, current => !current.running)
+  assert.equal(completed.hideInMs, 300_000)
+  now += 299_999
+  assert.equal((await manager.refreshbatch()).job.hideInMs, 1)
+  now++
+  assert.deepEqual(await manager.refreshbatch(), { job: null })
+})
+
+test("only the matching completed quota batch can be dismissed", async () => {
+  const manager = quotaRefresh(resolveLogin, async () => ({ outcome: "unchanged" }), () => 1000)
+  await manager.refreshbatch({ ids: ["a"] })
+  const completed = await waitForBatch(manager, current => !current.running)
+  await assert.rejects(manager.dismissrefresh({ id: "stale" }), { status: 409 })
+  assert.equal((await manager.refreshbatch()).job.id, completed.id)
+  assert.deepEqual(await manager.dismissrefresh({ id: completed.id }), { job: null })
+  assert.deepEqual(await manager.refreshbatch(), { job: null })
+})
 
 test("quota workers recheck the queued identity and isolate and redact failures", () => fixture(async context => {
   const { calls, load, save } = context

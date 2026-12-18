@@ -571,6 +571,7 @@ function edit(action, accounts) {
 const refreshLabels = { queued:"排队中", running:"读取中", updated:"已更新", unchanged:"未取得新读数", failed:"读取失败", skipped:"已跳过" }
 const batchOutcomes = new Map()
 let batchJob, batchSelection, batchTimer, batchVersion = 0, stopping = false
+let hideBatchTimer, dismissedJob, dismissingJob
 
 async function refreshOne(a) {
   refreshing.add(a.id)
@@ -610,10 +611,14 @@ function drawRefreshResults() {
     '<span>'+esc(item.user)+'</span><span class="muted">'+esc(item.error)+'</span></div>').join("")
 }
 function showBatch(job, started = false) {
+  clearTimeout(hideBatchTimer)
+  // A response sent just before expiry can arrive after the panel has closed.
+  if (job && job.id === dismissedJob) job = null
   const previous = batchJob
   if (job?.id !== previous?.id) {
     batchSelection = started ? new Set(job.items.map(item => item.id)) : null
     $("refreshResults").hidden = true
+    $("refreshResults").replaceChildren()
     $("refreshDetails").setAttribute("aria-expanded","false")
     $("refreshDetails").textContent = "查看明细"
   }
@@ -633,8 +638,17 @@ function showBatch(job, started = false) {
       " · 未取得新读数 "+counts.unchanged+" · 失败 "+counts.failed+" · 跳过 "+counts.skipped
     $("stopRefresh").hidden = !job.running
     $("stopRefresh").disabled = !counts.queued || job.stopping || stopping
+    $("dismissRefresh").hidden = job.running
+    $("dismissRefresh").disabled = dismissingJob === job.id
     drawRefreshResults()
-  } else if (previous?.running) notify("刷新任务已失效，请核对插件宿主是否重启")
+    if (!job.running && Number.isFinite(job.hideInMs)) {
+      hideBatchTimer = setTimeout(() => {
+        if (batchJob !== job) return
+        dismissedJob = job.id
+        showBatch(null)
+      },Math.max(0,job.hideInMs))
+    }
+  }
   drawRefreshButtons()
   if (job?.running) {
     if (!document.hidden) batchTimer = setTimeout(readBatch,1000)
@@ -682,6 +696,28 @@ $("refreshDetails").onclick = () => {
   $("refreshDetails").setAttribute("aria-expanded",String(!view.hidden))
   $("refreshDetails").textContent = view.hidden ? "查看明细" : "收起明细"
   drawRefreshResults()
+}
+$("dismissRefresh").onclick = async () => {
+  if (!batchJob || batchJob.running || dismissingJob === batchJob.id) return
+  const id = batchJob.id
+  ++batchVersion
+  dismissingJob = id
+  $("dismissRefresh").disabled = true
+  try {
+    const {job} = await api("dismissrefresh",{id})
+    if (batchJob?.id === id) {
+      dismissedJob = id
+      showBatch(job)
+    }
+  } catch (error) {
+    if (batchJob?.id === id) notify(error.message)
+    readBatch()
+  } finally {
+    if (dismissingJob === id) {
+      dismissingJob = null
+      $("dismissRefresh").disabled = false
+    }
+  }
 }
 $("stopRefresh").onclick = async () => {
   if (!batchJob?.running || batchJob.stopping || stopping) return

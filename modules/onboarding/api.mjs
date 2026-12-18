@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto"
 import { problem } from "../../core/gateway.mjs"
 import { diagnostic } from "../../core/diagnostic.mjs"
+import { disconnected } from "../../core/import-queue.mjs"
 import { importTexts } from "./files.mjs"
 
 const flowLifetime = 10 * 60_000
 const notFound = () => problem("接口或登录会话不存在", 404)
 
-async function readBody(req) {
+export async function readBody(req) {
   if (req.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
     throw problem("请使用 application/json", 415)
   }
@@ -151,12 +152,14 @@ export function createAccountAPI(enrollment, web, webKey) {
     return report(await status())
   }
 
-  async function importAccounts(body) {
+  async function importAccounts(body, signal) {
     if (active()) throw problem("请先完成或取消正在进行的授权", 409)
     const proxy = proxyChoice(body)
     const secrets = []
     const files = importTexts(body.files, secrets)
     const ctx = await enrollment.prepare(proxy)
+    // Stop before dispatch, but always reconcile an import once submitted.
+    if (signal.aborted) throw disconnected()
     // The native import endpoint rejects proxy overrides for plugin accounts.
     const rows = await upstream(ctx, () => web.importFiles(ctx.provider, files), secrets)
     const imported = rows.map(row => {
@@ -178,10 +181,9 @@ export function createAccountAPI(enrollment, web, webKey) {
     if (req.method === "GET" && path === "/proxies") return { data: await enrollment.proxies() }
     if (req.method === "GET" && path === "/accounts") return { data: await enrollment.accounts() }
     if (req.method === "POST" && path === "/oauth/start") return start(await readBody(req))
-    if (req.method === "POST" && path === "/accounts/import") return importAccounts(await readBody(req))
     const match = /^\/oauth\/([a-zA-Z0-9_-]+)(?:\/(callback|cancel))?$/.exec(path)
     if (!match || req.method !== (match[2] ? "POST" : "GET")) throw notFound()
     return session(match[1], match[2], match[2] === "callback" ? await readBody(req) : null)
   }
-  return { handle, active, discard }
+  return { handle, active, discard, importAccounts, authorizationUntil: () => active() ? flow.expires : 0 }
 }

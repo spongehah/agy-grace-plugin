@@ -13,10 +13,13 @@ $("pluginSettings").onclick = async () => {
 function openPreferences(config) {
   dialog("插件设置", $("preferences").innerHTML, "", null)
   const fields = $("preferenceFields"), port = $("servicePort")
+  const queue = $("queueLimit"), timeout = $("queueTimeout")
   const admin = $("candidate"), url = $("webURL"), web = $("webKey"), key = $("graceKey")
   const host = $("listenHost"), listener = $("listenPort")
   const local = "127.0.0.1"
   const portChanged = () => Number(port.value) !== config.port
+  const queueChanged = () => queue.valueAsNumber !== (config.queue_limit ?? 10) ||
+    timeout.valueAsNumber !== (config.queue_timeout_seconds ?? 300)
   const urlChanged = () => url.value.trim() !== config.web_url
   const externalChanged = () => urlChanged() || web.value || key.value ||
     host.value.trim() !== config.listen_host || listener.valueAsNumber !== config.listen_port
@@ -68,12 +71,17 @@ function openPreferences(config) {
   function showConfig(next, section) {
     // A fresh status read must not replace unfinished edits in other sections.
     if (!section || !portChanged()) port.value = next.port
+    if (!section || section === "queue" || !queueChanged()) {
+      queue.value = next.queue_limit ?? 10
+      timeout.value = next.queue_timeout_seconds ?? 300
+    }
     if (!section || section === "external" || !externalChanged()) {
       url.value = next.web_url
       host.value = next.listen_host
       listener.value = next.listen_port
     }
     config = next
+    status("queueWaiting",config.queue_waiting > 0,"等待中 "+number(config.queue_waiting)+" 项")
     status("adminStatus",config.admin_configured,config.admin_configured ? "已配置" : "未配置")
     status("apiStatus",config.enabled,config.enabled ? "已启用" : "未启用")
     admin.placeholder = config.admin_configured ? "填写新的 Admin Key 以替换" : "填写 Admin Key，不含 Bearer 前缀"
@@ -103,7 +111,7 @@ function openPreferences(config) {
     if (section === "admin") {
       admin.value = ""
       reload()
-    } else {
+    } else if (section === "external") {
       clearExternal()
       confirmRevoke(false)
     }
@@ -129,7 +137,7 @@ function openPreferences(config) {
     if (!portChanged()) throw new Error("当前正在使用此端口")
     const value = port.valueAsNumber
     if (!Number.isInteger(value) || value<1024 || value>65535) throw new Error("请输入 1024–65535 之间的整数端口")
-    if (admin.value || externalChanged()) throw new Error("切换端口会重载页面。请先保存其他区域的修改，或清空未保存的输入。")
+    if (admin.value || queueChanged() || externalChanged()) throw new Error("切换端口会重载页面。请先保存其他区域的修改，或还原未保存的输入。")
     if (config.enabled && config.listen_host !== local && value === config.listen_port) throw new Error("服务端口不能与远程 API 端口相同")
     await changeServicePort(config.port,value)
     feedback("port","端口已保存，等待页面重载…")
@@ -139,6 +147,12 @@ function openPreferences(config) {
     if (!value) throw new Error("请输入管理密钥")
     if (value === key.value.trim() || value === web.value.trim()) throw new Error("管理密钥需与对外 API 凭据分开")
     await save("admin",{key:value},"管理密钥已验证并保存")
+  })
+  action("saveQueue","queue",async () => {
+    const limit = queue.valueAsNumber, seconds = timeout.valueAsNumber
+    if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("等待上限应为大于或等于 0 的整数")
+    if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 86400) throw new Error("等待超时应为 1–86400 之间的整数秒")
+    await save("queue",{queue_limit:limit,queue_timeout_seconds:seconds},"文件导入队列设置已生效")
   })
   action("saveExternal","external",async () => {
     const listen = listenerDraft()
@@ -171,7 +185,7 @@ function openPreferences(config) {
   }
   function requestClose() {
     if ($("close").disabled) return
-    if (!admin.value && !externalChanged() && !portChanged()) return modal.close()
+    if (!admin.value && !externalChanged() && !portChanged() && !queueChanged()) return modal.close()
     discardPrompt(true)
   }
   $("close").onclick = requestClose

@@ -85,6 +85,26 @@ test("settings sections save independently and credentials survive a service por
   await moved("/v1/agy/accounts", undefined, 401, { authorization: "Bearer " + external.api_key })
 }))
 
+test("queue settings persist independently across restarts without changing API credentials", fixture(async ({ service, verified }) => {
+  const send = service(3487)
+  const defaults = await send("/api/settings")
+  assert.equal(defaults.queue_limit, 10)
+  assert.equal(defaults.queue_timeout_seconds, 300)
+  const body = { section: "queue", queue_limit: 3, queue_timeout_seconds: 90 }
+  await send("/api/settings", body, 403, { authorization: "Bearer " + external.api_key })
+  for (const queue_timeout_seconds of [0, -1, 86401, "1", null, 2.5]) {
+    await send("/api/settings", { ...body, queue_timeout_seconds }, 400)
+  }
+  await send("/api/settings", body)
+  assert.deepEqual(verified, [])
+  await send("/api/settings", external)
+  const restored = await service(3488)("/api/settings")
+  assert.equal(restored.enabled, true)
+  assert.equal(restored.queue_limit, 3)
+  assert.equal(restored.queue_timeout_seconds, 90)
+  assert.equal(restored.queue_waiting, 0)
+}))
+
 test("session, Admin, Web and external keys cannot substitute for one another", fixture(async ({ service, admins, verified }) => {
   const send = service(3487)
   const machine = { authorization: "Bearer " + external.api_key }

@@ -27,19 +27,19 @@ export function handler(manager, session, port, external = createExternalAPI(man
   const json = (data, status = 200) => Response.json(data, { status, headers })
   async function settings(body) {
     if (!body) return { ...await external.configure(), port, admin_configured: await manager.hasAdmin() }
-    if (body.section === "external") return external.configure(body)
+    if (body.section === "external" || body.section === "queue") return external.configure(body)
     if (body.section !== "admin") throw problem("未知的插件设置")
     await external.checkAdmin(body.key)
     return manager.admin(body)
   }
   let writing = false
-  return async function respond(req) {
+  return async function respond(req, server) {
     try {
       const origin = req.headers.get("origin")
       if ((origin && origin !== "null") || req.headers.get("host") !== "127.0.0.1:" + port) throw problem("无权访问", 403)
       const url = new URL(req.url)
       const path = url.pathname
-      if (path.startsWith("/v1/")) return external.handle(req)
+      if (path.startsWith("/v1/")) return external.handle(req, undefined, server)
       const file = files.get(path)
       if (file && req.method === "GET") {
         const meta = path === "/" ? { "X-Grace-Service": proof, "Access-Control-Expose-Headers": "X-Grace-Service" } : {}

@@ -43,7 +43,7 @@ export function createListener(handle, isCurrent) {
     try {
       next.server = Bun.serve({
         ...serverLimits, hostname: next.host, port: next.port,
-        fetch(req) { return handle(req, next) },
+        fetch(req, server) { return handle(req, next, server) },
       })
     } catch {
       const hint = active?.port === next.port ? "。同端口切换网卡时，请先保存为仅本机监听" : ""

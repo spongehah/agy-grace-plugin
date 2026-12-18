@@ -39,8 +39,13 @@ Content-Type: application/json
 | 401 | 确认对外 API 已启用且 Grace API Key 正确。 |
 | 403 | 检查调用来源、服务地址和 Magpie Web 授权。 |
 | 404 | 检查接口路径或会话是否仍有效。 |
-| 409 | 检查是否存在正在进行的操作或配置冲突。 |
-| 5xx | 服务异常或超时。连接中断时也应先核对操作结果，避免重复写入。 |
+| 409 | 若 `code` 为 `import_queue_full`，本次导入未执行，可稍后重试。其他冲突请先核对操作状态和配置。 |
+| 504 | 仅 `code` 为 `import_queue_timeout` 时可确认请求排队超时、未执行。其他 504 请先核对结果。 |
+| 其他 5xx | 服务异常。连接中断时也应先核对操作结果，避免重复写入。 |
+
+## 导入超时
+
+`POST /v1/agy/accounts/import` 会在原连接上等待执行并返回结果。本机和远程请求共用[文件导入队列](agy/accounts.md#排队与重试)。实际耗时包括排队和执行两部分。客户端与反向代理的超时应覆盖最长等待时间、约 190 秒的宿主导入时间，并留出余量。默认最多排队 300 秒，下面的 Nginx 示例预留 600 秒。调高最长等待时间时，请同步调整超时。
 
 ## 跨服务器访问
 
@@ -58,7 +63,7 @@ Content-Type: application/json
 
 反向代理与 Magpie 在同一网络命名空间时，可保留默认的仅本机配置。Docker 的 `127.0.0.1` 在容器内，单独映射宿主机端口无法访问只监听容器回环地址的服务。可让反向代理与 Magpie 共享网络命名空间。
 
-以下 Nginx 示例适用于已有的受控 HTTPS 站点，仅转发 `/v1/agy/`。按实际服务端口同时调整 `proxy_pass` 和 `Host`，限制可信调用方来源，保留认证头，不要记录敏感请求。
+以下 Nginx 示例适用于已有的受控 HTTPS 站点，仅转发 `/v1/agy/`。按实际服务端口同时调整 `proxy_pass` 和 `Host`，并按最长等待时间调整 `proxy_read_timeout`。限制可信调用方来源，保留认证头，不要记录敏感请求。
 
 ```nginx
 location ^~ /v1/agy/ {
@@ -69,7 +74,7 @@ location ^~ /v1/agy/ {
     proxy_set_header X-Grace-Session "";
     proxy_http_version 1.1;
     proxy_request_buffering off;
-    proxy_read_timeout 210s;
+    proxy_read_timeout 600s;
     client_max_body_size 8m;
 }
 ```

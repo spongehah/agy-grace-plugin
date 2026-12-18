@@ -63,12 +63,12 @@ const fixture = run => async () => {
       return web
     }
     const api = createExternalAPI(enrollment, { directory, webFactory })
-    async function request(path, body, headers = {}) {
+    async function request(path, body, headers = {}, signal) {
       const host = "127.0.0.1:3487"
       const auth = { authorization: "Bearer " + config.api_key, ...headers }
       if (!auth.authorization) delete auth.authorization
       const req = new Request("http://" + host + "/v1/agy/" + path, {
-        method: body === undefined ? "GET" : "POST", body: JSON.stringify(body),
+        method: body === undefined ? "GET" : "POST", body: JSON.stringify(body), signal,
         headers: { host, "content-type": "application/json", ...auth },
       })
       const res = await api.handle(req)
@@ -181,6 +181,166 @@ test("the API key stays separate from Web credentials and is only stored as a di
   assert.equal((await request("accounts", undefined, { authorization: "Bearer " + replacement })).status, 200)
 }))
 
+const importBody = serial => ({ ...choice, files: [{ ...JSON.parse(file), serial }] })
+
+async function waitFor(check) {
+  const deadline = Date.now() + 2000
+  do {
+    if (await check()) return
+    await new Promise(resolve => setTimeout(resolve, 5))
+  } while (Date.now() < deadline)
+  assert.fail("import queue did not reach the expected state")
+}
+
+const waiting = (api, count) => waitFor(async () => (await api.configure()).queue_waiting === count)
+
+// Hold the leading import until the queue has been inspected. Number the input
+// files so duplicate deliveries or a change in ordering are observable.
+async function heldImport({ web, request }, inspect, rejectId) {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const seen = [], pending = []
+  let active = 0, peak = 0
+  web.importFiles = async (_, [text]) => {
+    const { serial } = JSON.parse(text)
+    seen.push(serial)
+    peak = Math.max(peak, ++active)
+    try {
+      if (serial === 0) await gate
+      if (serial === rejectId) throw Object.assign(new Error("invalid_grant"), { status: 400 })
+      return [{ status: "added", user: account.user }]
+    } finally { active-- }
+  }
+  const submit = (id, signal) => pending.push(request("accounts/import", importBody(id), {}, signal))
+  submit(0)
+  try {
+    await waitFor(() => seen.length === 1)
+    await inspect(submit)
+    assert.deepEqual(seen, [0])
+  } finally {
+    release()
+    await Promise.allSettled(pending)
+  }
+  assert.equal(peak, 1)
+  return { seen, responses: await Promise.all(pending) }
+}
+
+test("one import runs and ten wait FIFO; a rejected file does not stop or replay the queue", fixture(async context => {
+  const { api, request, ok } = context
+  await api.configure(config)
+  assert.equal((await api.configure()).queue_limit, 10)
+  const { seen, responses } = await heldImport(context, async submit => {
+    for (let i = 1; i <= 10; i++) {
+      submit(i)
+      await waiting(api, i)
+    }
+    assert.equal((await request("accounts/import", importBody(11), { authorization: "" })).status, 401)
+    const { status, body } = await request("accounts/import", importBody(11))
+    assert.equal(status, 409)
+    assert.ok(typeof body.error === "string" && body.error.length)
+    assert.equal(body.code, "import_queue_full")
+    assert.equal(body.queue_limit, 10)
+    assert.equal(body.queue_waiting, 10)
+    assert.equal((await request("oauth/start", choice)).status, 409)
+    assert.deepEqual((await ok("accounts")).data, [account])
+    assert.deepEqual((await ok("proxies")).data, [proxy])
+  }, 3)
+  assert.deepEqual(seen, Array.from({ length: 11 }, (_, i) => i))
+  assert.deepEqual(responses.map(r => r.status), seen.map(id => id === 3 ? 400 : 200))
+  assert.equal((await api.configure()).queue_waiting, 0)
+}))
+
+test("live queue limit changes retain accepted requests and zero allows only an idle import", fixture(async context => {
+  const { api, request } = context
+  const limit = queue_limit => api.configure({ section: "queue", queue_limit })
+  await api.configure(config)
+  for (const value of [-1, 0.5, "1"]) await assert.rejects(limit(value), { status: 400 })
+  const { seen, responses } = await heldImport(context, async submit => {
+    await limit(1)
+    submit(1)
+    await waiting(api, 1)
+    assert.equal((await request("accounts/import", importBody(2))).status, 409)
+    await limit(2)
+    submit(2)
+    await waiting(api, 2)
+    await limit(0)
+    assert.equal((await api.configure()).queue_limit, 0)
+    const { status, body } = await request("accounts/import", importBody(3))
+    assert.equal(status, 409)
+    assert.equal(body.queue_limit, 0)
+    assert.equal(body.queue_waiting, 2)
+  })
+  assert.deepEqual(seen, [0, 1, 2])
+  assert.deepEqual(responses.map(r => r.status), [200, 200, 200])
+  const idle = await heldImport(context, async () => {
+    const { status, body } = await request("accounts/import", importBody(4))
+    assert.equal(status, 409)
+    assert.equal(body.queue_waiting, 0)
+    assert.equal(body.code, "import_queue_full")
+  })
+  assert.equal(idle.responses[0].status, 200)
+}))
+
+test("a wait timeout removes the request while the first import is still running", fixture(async context => {
+  const { api } = context
+  await api.configure(config)
+  await api.configure({ section: "queue", queue_limit: 1, queue_timeout_seconds: 1 })
+  const { seen, responses } = await heldImport(context, async submit => {
+    submit(1)
+    await waiting(api, 1)
+    await waiting(api, 0)
+    submit(2)
+    await waiting(api, 1)
+  })
+  assert.deepEqual(seen, [0, 2])
+  assert.equal(responses[1].status, 504)
+  assert.equal(responses[1].body.code, "import_queue_timeout")
+  assert.equal(responses[1].body.queue_timeout_seconds, 1)
+  assert.match(responses[1].body.error, /未执行导入/)
+}))
+
+test("revocation rejects queued imports before they can reach the upstream", fixture(async ({ api, request, ok, calls }) => {
+  await api.configure(config)
+  await ok("oauth/start", choice)
+  const pending = request("accounts/import", importBody(1))
+  await waiting(api, 1)
+  await api.configure({ enabled: false })
+  assert.equal((await pending).status, 401)
+  assert.equal((await api.configure()).queue_waiting, 0)
+  assert.deepEqual(calls.imports, [])
+}))
+
+test("shortening the wait applies to time already spent behind OAuth", fixture(async ({ api, request, ok, calls }) => {
+  await api.configure(config)
+  const start = await ok("oauth/start", choice)
+  const pending = request("accounts/import", importBody(1))
+  await waiting(api, 1)
+  await new Promise(resolve => setTimeout(resolve, 1050))
+  const saved = await api.configure({ section: "queue", queue_limit: 2, queue_timeout_seconds: 1 })
+  assert.equal(saved.queue_waiting, 0)
+  assert.equal((await pending).status, 504)
+  await ok("oauth/" + start.session_id + "/cancel", {})
+  assert.deepEqual(calls.imports, [])
+}))
+
+test("aborting a waiting import frees its place without reaching Web", fixture(async context => {
+  const { api } = context
+  await api.configure(config)
+  await api.configure({ section: "queue", queue_limit: 1 })
+  const { seen, responses } = await heldImport(context, async submit => {
+    const controller = new AbortController()
+    submit(1, controller.signal)
+    await waiting(api, 1)
+    controller.abort()
+    await waiting(api, 0)
+    submit(2)
+    await waiting(api, 1)
+  })
+  assert.deepEqual(seen, [0, 2])
+  assert.equal(responses[1].status, 499)
+  assert.equal(responses[2].status, 200)
+}))
+
 test("one pending OAuth flow owns the selected proxy and its callback finishes only once", fixture(async ({ api, request, ok, calls }) => {
   await api.configure(config)
   const start = await ok("oauth/start", choice)
@@ -191,12 +351,15 @@ test("one pending OAuth flow owns the selected proxy and its callback finishes o
   const path = "oauth/" + start.session_id
   assert.equal((await ok(path)).status, "waiting")
   assert.equal((await request("oauth/start", choice)).status, 409)
-  assert.equal((await request("accounts/import", { ...choice, files: [file] })).status, 409)
+  const pending = request("accounts/import", { ...choice, files: [file] })
+  await waiting(api, 1)
+  assert.equal((await ok(path)).status, "waiting")
   assert.deepEqual(calls.imports, [])
   assert.deepEqual(calls.starts, ["@px1"])
   const callback = () => request(path + "/callback", { code: "private-code" })
   const replies = await Promise.all([callback(), callback()])
   assert.ok(replies.some(r => r.status === 200))
+  assert.equal((await pending).status, 200)
   const done = await ok(path)
   assert.equal(done.status, "done")
   assert.equal(api.inUse(), false)
@@ -204,7 +367,7 @@ test("one pending OAuth flow owns the selected proxy and its callback finishes o
   assert.equal(done.proxy_bound, true)
   await callback()
   assert.deepEqual(calls.callbacks, [["native1", "private-code"]])
-  assert.deepEqual(calls.bindings, [["@px1", [account.user], true]])
+  assert.deepEqual(calls.bindings, [["@px1", [account.user], true], ["@px1", [account.user], false]])
 }))
 
 test("installing flows accept a redirect URL only after the login is waiting", fixture(async ({ api, request, ok, flow, calls }) => {
@@ -241,11 +404,15 @@ test("cancellation stops the waiting Web sign-in and prevents callback replay", 
   await api.configure(config)
   const { session_id } = await ok("oauth/start", choice)
   const path = "oauth/" + session_id
+  const pending = request("accounts/import", importBody(1))
+  await waiting(api, 1)
+  assert.deepEqual(calls.imports, [])
   assert.equal((await ok(path + "/cancel", {})).status, "canceled")
+  assert.equal((await pending).status, 200)
   await request(path + "/callback", { code: "private-code" })
   assert.deepEqual(calls.cancellations, ["native1"])
   assert.deepEqual(calls.callbacks, [])
-  assert.deepEqual(calls.bindings, [])
+  assert.deepEqual(calls.bindings, [["@px1", [account.user], false]])
 }))
 
 test("file import binds only successful users and hides credentials and opaque errors", fixture(async ({ api, calls, ok }) => {

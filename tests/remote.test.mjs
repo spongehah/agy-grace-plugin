@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { networkInterfaces, tmpdir } from "node:os"
 import { join } from "node:path"
 import { createExternalAPI } from "../core/external-api.mjs"
+import { handler } from "../server.mjs"
 
 // A wildcard bind is safe only inside the isolated Docker --network none suite.
 const isolated = process.platform === "linux" && globalThis.Bun &&
@@ -32,10 +33,13 @@ function get(port, path = accounts, headers = auth) {
 const fixture = run => async () => {
   const directory = await mkdtemp(join(tmpdir(), "grace-remote-"))
   const state = { current: true, reads: 0 }
-  const enrollment = { async accounts() { state.reads++; return [user] } }
+  const enrollment = {
+    async accounts() { state.reads++; return [user] },
+    async prepare(proxyId) { return { provider: "agy-cli", proxyId } },
+  }
   const make = () => createExternalAPI(enrollment, {
     directory, port: 3487, sessionKey, isCurrent: async () => state.current,
-    webFactory: () => ({ async verify() {} }),
+    webFactory: () => ({ async verify() {}, importFiles: state.importFiles }),
   })
   const api = make()
   const reserved = occupy()
@@ -74,6 +78,55 @@ remote("remote API is opt-in and never serves private files, pairing routes or b
   assert.deepEqual(await (await get(port)).json(), { data: [user] })
   await api.configure({ enabled: false })
   await assert.rejects(get(port))
+}))
+
+remote("both listeners share queue slots and a disconnected caller never reaches Web", fixture(async ({ api, options, port, state }) => {
+  const seen = []
+  let release, serve
+  const gate = new Promise(resolve => { release = resolve })
+  state.importFiles = async (_, [file]) => {
+    seen.push(JSON.parse(file).serial)
+    await gate
+    return []
+  }
+  const local = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 1, fetch: (req, server) => serve(req, server) })
+  serve = handler({}, sessionKey, local.port, api)
+  const send = (target, serial, signal) => fetch("http://127.0.0.1:" + target + "/v1/agy/accounts/import", {
+    method: "POST", proxy: null, keepalive: false, signal: signal ?? AbortSignal.timeout(4500),
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ proxy_id: "direct", files: [{ serial, token: { refresh_token: "synthetic" } }] }),
+  })
+  async function wait(check) {
+    const deadline = Date.now() + 1500
+    while (!await check(await api.configure())) {
+      if (Date.now() > deadline) assert.fail("queue did not reach expected state")
+      await Bun.sleep(10)
+    }
+  }
+  try {
+    await api.configure(options)
+    await api.configure({ section: "queue", queue_limit: 1 })
+    const first = send(port, 0)
+    await wait(() => seen.length === 1)
+    const controller = new AbortController()
+    const aborted = send(port, 1, controller.signal).catch(() => null)
+    await wait(config => config.queue_waiting === 1)
+    assert.equal((await send(local.port, 2)).status, 409)
+    controller.abort()
+    await aborted
+    await wait(config => config.queue_waiting === 0)
+    const next = send(local.port, 3)
+    await wait(config => config.queue_waiting === 1)
+    // Remain queued longer than the local listener's normal idle timeout.
+    await Bun.sleep(1200)
+    release()
+    assert.equal((await first).status, 200)
+    assert.equal((await next).status, 200)
+    assert.deepEqual(seen, [0, 3])
+  } finally {
+    release()
+    await local.stop(true)
+  }
 }))
 
 remote("invalid addresses and busy ports do not replace a working listener or its key", fixture(async ({ api, options, port }) => {

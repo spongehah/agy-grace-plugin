@@ -143,6 +143,21 @@
         <div id="adminFeedback" role="status"></div>
       </section>
       <section>
+        <h3>文件导入等待队列<span id="queueWaiting" class="tag"></span></h3>
+        <div class="web-fields">
+          <label>等待上限（项）
+            <input id="queueLimit" type="number" min="0" step="1" inputmode="numeric" required>
+            <small>仅文件导入请求会排队，不含正在执行的请求。0 表示不再接受排队。调低上限会保留已排队的请求。</small>
+          </label>
+          <label>等待超时（秒）
+            <input id="queueTimeout" type="number" min="1" max="86400" step="1" inputmode="numeric" required>
+            <small>从入队时算起，范围为 1–86400 秒。修改对已排队的请求立即生效，缩短时限可能立即移除已超时的请求。</small>
+          </label>
+        </div>
+        <div class="pair api-actions"><button id="saveQueue">保存队列设置</button></div>
+        <div id="queueFeedback" role="status"></div>
+      </section>
+      <section>
         <h3>对外 API<span id="apiStatus" class="tag"></span></h3>
         <div id="apiSummary">
           本机调用地址 <code id="apiAddress"></code>

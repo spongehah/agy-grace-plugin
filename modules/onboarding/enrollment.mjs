@@ -13,8 +13,7 @@ function proxyFor(snap, id) {
   return { choice: "@" + id, fingerprint: proxy.testKey }
 }
 
-// File verification uses the provider default, which can differ from the
-// requested proxy. Cover both choices and any credentials on group members.
+// Mask the requested route, the provider default and group members.
 function proxyMask({ settings, provider }, choice, proxy) {
   const refs = [choice, provider.proxy || settings.proxy]
   const saved = settings.proxies ?? []
@@ -28,8 +27,7 @@ function proxyMask({ settings, provider }, choice, proxy) {
   return text => maskValues(text, secrets)
 }
 
-// Web accepts a per-login URL. Keep it private until the host confirms
-// OAuth; the public proxy_id must never contain this value.
+// Both Web routes accept a temporary proxy URL. Never expose it as proxy_id.
 function loginURL(url, proxy) {
   if (!proxy.username && !proxy.password) return url
   const user = encodeURIComponent(proxy.username || "")
@@ -144,7 +142,7 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     if (snap.disabled) throw problem("Magpie 已关闭账号发现", 409)
     const plan = typeof proxy === "string" ? null : planOne(snap.settings, snap.providers, proxy)
     const id = plan ? plan.id : proxy
-    const selected = id === null ? { choice: oauth ? loginURL(plan.url, proxy) : null } : proxyFor(snap, id)
+    const selected = id === null ? { choice: loginURL(plan.url, proxy) } : proxyFor(snap, id)
     const pending = plan && plan.action !== "reuse" ? proxy : null
     // Keep only the information needed to detect an intervening edit.
     const before = new Map(snap.rows.map(({ key, id, user }) => [key, { id, user }]))
@@ -158,11 +156,17 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     const snap = await snapshot()
     if (snap.disabled || snap.provider.id !== context.provider) throw changed()
     if (context.pending) {
-      // A concurrent import must not turn an add into a rename or reuse.
+      // Two requests may both have verified through the same new proxy.
+      // Only an exact match can replace a planned add with a reuse.
       let plan
       try { plan = planOne(snap.settings, snap.providers, context.pending) }
       catch { throw changed() }
-      if (plan.id !== context.proxyId) throw changed()
+      if (plan.id !== context.proxyId) {
+        const saved = snap.settings.proxies?.find(p => p.id === plan.id)
+        if (context.proxyId !== null || plan.action !== "reuse" || !saved ||
+            (saved.user ?? "") !== (context.pending.username ?? "") ||
+            (saved.pass ?? "") !== (context.pending.password ?? "")) throw changed()
+      }
     }
     if (context.proxyId !== null && context.proxyId !== "direct" &&
         (!snap.settings.proxies?.some(p => p.id === context.proxyId) ||
@@ -196,22 +200,48 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     if (!context.pending && chosen.every(row => snap.provider.accountProxies?.[row.key] === context.choice)) {
       return new Map(chosen.map(({ key, id }) => [key, { id, proxy_bound: true }]))
     }
-    // Only create or rename after matching a successful login. Keep the
-    // original provider and login revisions pinned across the settings write.
+    // A different login can change the files between snapshot and exchange.
+    // Retry only an unapplied local write, pinning even newly added logins.
+    async function recheck(target) {
+      const current = await check(target)
+      const byKey = new Map(current.rows.map(row => [row.key, row]))
+      for (const { key, id, home } of chosen) {
+        const row = byKey.get(key)
+        if (row?.id !== id || row.home !== home ||
+            current.provider.accountProxies?.[key] !== snap.provider.accountProxies?.[key]) throw changed()
+      }
+      // Another writer took the newly created proxy. Leave its references intact.
+      if (createdOrRenamed && Object.entries(current.provider.accountProxies ?? {}).some(
+        ([key, value]) => value === target.choice && snap.provider.accountProxies?.[key] !== value)) throw changed()
+      return current
+    }
+
+    async function writeChecked(initial, target, write) {
+      let current = initial
+      for (let attempt = 0; ; attempt++) {
+        try { return await write(current) }
+        catch (error) {
+          if (!error.staleSnapshot || attempt >= 3) throw error
+          await new Promise(resolve => setTimeout(resolve, 10 * (attempt + 1)))
+          current = await recheck(target)
+        }
+      }
+    }
+
     let target = context
+    let createdOrRenamed = false
     if (context.pending) {
-      const saved = await writeProxies(snap, data => importOne(data, snap.providers, context.pending))
+      const saved = await writeChecked(snap, context, current =>
+        writeProxies(current, data => importOne(data, current.providers, context.pending)))
+      createdOrRenamed = saved.count > 0
       target = { ...context, pending: null, proxyId: saved.id, choice: "@" + saved.id, fingerprint: saved.fingerprint }
     }
-    let binding = snap
     try {
-      if (context.pending) {
-        const after = await check(target)
-        binding = { ...snap, settings: after.settings, dependencies: { ...snap.dependencies, "settings.json": after.s.revision } }
-      }
-      await assignProxy(binding, chosen, target.choice, context.replaceDefault ? context.choice : undefined)
+      const binding = context.pending ? await recheck(target) : snap
+      await writeChecked(binding, target, current =>
+        assignProxy(current, chosen, target.choice, context.replaceDefault ? context.choice : undefined))
     } catch (error) {
-      if (context.pending) await undoImport(target, snap.settings).catch(() => {})
+      if (createdOrRenamed) await undoImport(target, snap.settings).catch(() => {})
       throw error
     }
     Object.assign(context, target)

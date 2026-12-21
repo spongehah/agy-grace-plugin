@@ -18,7 +18,7 @@ function openPreferences(config) {
   const host = $("listenHost"), listener = $("listenPort")
   const local = "127.0.0.1"
   const portChanged = () => Number(port.value) !== config.port
-  const queueChanged = () => queue.valueAsNumber !== (config.queue_limit ?? 10) ||
+  const queueChanged = () => queue.valueAsNumber !== (config.queue_limit ?? 40) ||
     timeout.valueAsNumber !== (config.queue_timeout_seconds ?? 300)
   const urlChanged = () => url.value.trim() !== config.web_url
   const externalChanged = () => urlChanged() || web.value || key.value ||
@@ -72,7 +72,7 @@ function openPreferences(config) {
     // A fresh status read must not replace unfinished edits in other sections.
     if (!section || !portChanged()) port.value = next.port
     if (!section || section === "queue" || !queueChanged()) {
-      queue.value = next.queue_limit ?? 10
+      queue.value = next.queue_limit ?? 40
       timeout.value = next.queue_timeout_seconds ?? 300
     }
     if (!section || section === "external" || !externalChanged()) {

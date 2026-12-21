@@ -18,27 +18,37 @@ const proxy = { id: "px1", name: "Tokyo" }
 const file = JSON.stringify({ token: { refresh_token: "private-refresh" }, id_token_email: account.user })
 
 function redacted(value) {
-  assert.doesNotMatch(JSON.stringify(value), /private-|native1|magpie_web_|W{32}|(?:A_){20}|refresh_token|plugin-auth/)
+  assert.doesNotMatch(JSON.stringify(value), /private-|native\d+|magpie_web_|W{32}|(?:A_){20}|refresh_token|plugin-auth/)
 }
 
-const fixture = run => async () => {
+const fixture = (run, env = {}) => async () => {
   const directory = await mkdtemp(join(tmpdir(), "grace-onboarding-"))
   try {
     const calls = { starts: [], callbacks: [], cancellations: [], imports: [], bindings: [], reads: 0 }
     // The upstream response deliberately carries data that must never cross the API boundary.
     const flow = { id: "native1", agent: "agy-cli", state: "waiting", url: authURL, pasteCode: true,
       proxy: "http://private-user:private-pass@proxy.test", cookie: "magpie_web_3430=private-cookie" }
+    const flows = new Map()
     const web = {
       async verify() {},
-      async start(value) { calls.starts.push(value); return { ...flow } },
-      async status(id) { assert.equal(id, flow.id); return { ...flow } },
+      async verifyEnrollment() {},
+      async start(value) {
+        const n = calls.starts.push(value)
+        const current = n === 1 ? flow : { ...flow, id: "native" + n, state: "waiting" }
+        flows.set(current.id, current)
+        return { ...current }
+      },
+      async status(id) {
+        if (!flows.has(id)) throw Object.assign(new Error("session gone"), { status: 404 })
+        return { ...flows.get(id) }
+      },
       async callback(id, value) {
         calls.callbacks.push([id, value])
-        Object.assign(flow, { state: "done", user: account.user })
+        Object.assign(flows.get(id), { state: "done", user: id === flow.id ? account.user : "b@x" })
       },
-      async cancel(id) { calls.cancellations.push(id); flow.state = "canceled" },
-      async importFiles(provider, files) {
-        calls.imports.push([provider, files])
+      async cancel(id) { calls.cancellations.push(id); flows.get(id).state = "canceled" },
+      async importFiles(provider, files, proxy) {
+        calls.imports.push([provider, files, proxy])
         return [
           { status: "added", user: account.user, auth: "private-auth" },
           { status: "failed", user: "b@x", error: "private-upstream" },
@@ -51,13 +61,13 @@ const fixture = run => async () => {
       async accounts() { calls.reads++; return { data: [account], total: 1, page: 1, pageSize: 100 } },
       async proxies() { calls.reads++; return { data: [proxy], total: 1, page: 1, pageSize: 100 } },
       async prepare(id) {
-        assert.equal(id, choice.proxy_id)
-        return { provider: "agy-cli", choice: "@px1", proxyId: id, before: new Map() }
+        assert.match(id, /^(?:px[0-9]+|direct)$/)
+        return { provider: "agy-cli", choice: id === "direct" ? id : "@" + id, proxyId: id, before: new Map() }
       },
-      async check(ctx) { assert.equal(ctx.choice, "@px1") },
+      async check(ctx) { assert.equal(ctx.choice, ctx.proxyId === "direct" ? "direct" : "@" + ctx.proxyId) },
       async bind(ctx, users, oauth) {
         calls.bindings.push([ctx.choice, users, !!oauth])
-        return new Map([[account.user, { id: account.id, proxy_bound: true }]])
+        return new Map(users.map(user => [user, { id: user[0], proxy_bound: true }]))
       },
     }
     function webFactory({ web_url, web_key }) {
@@ -65,7 +75,7 @@ const fixture = run => async () => {
       assert.equal(web_key, config.web_key)
       return web
     }
-    const api = createExternalAPI(enrollment, { directory, webFactory })
+    const api = createExternalAPI(enrollment, { directory, webFactory, env })
     async function request(path, body, headers = {}, signal) {
       const host = "127.0.0.1:3487"
       const auth = { authorization: "Bearer " + config.api_key, ...headers }
@@ -85,7 +95,7 @@ const fixture = run => async () => {
       assert.equal(res.status, 200, JSON.stringify(res.body))
       return res.body
     }
-    await run({ api, request, ok, calls, web, flow, directory, enrollment })
+    await run({ api, request, ok, calls, web, flow, flows, directory, enrollment })
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -273,7 +283,10 @@ test("the API key stays separate from Web credentials and is only stored as a di
   assert.equal((await request("accounts", undefined, { authorization: "Bearer " + replacement })).status, 200)
 }))
 
-const importBody = serial => ({ ...choice, files: [{ ...JSON.parse(file), serial }] })
+const serialFixture = run => fixture(run, { AGY_CLI_IMPORT_CONCURRENCY: "1" })
+const importBody = serial => ({ ...choice, files: [{
+  token: { refresh_token: "private-" + serial }, id_token_email: serial + "@x", serial,
+}] })
 
 async function waitFor(check) {
   const deadline = Date.now() + 2000
@@ -285,6 +298,102 @@ async function waitFor(check) {
 }
 
 const waiting = (api, count) => waitFor(async () => (await api.configure()).queue_waiting === count)
+
+// Hold independent Web requests open together. A queue-length assertion alone
+// would also pass if one client silently serialized the actual Web calls.
+for (const [label, env, imports, logins] of [
+  ["default", {}, 4, 8],
+  ["lower", { AGY_CLI_IMPORT_CONCURRENCY: "2", AGY_CLI_OAUTH_CONCURRENCY: "3" }, 2, 3],
+  ["higher", { AGY_CLI_IMPORT_CONCURRENCY: "6", AGY_CLI_OAUTH_CONCURRENCY: "10" }, 6, 10],
+  ["invalid", { AGY_CLI_IMPORT_CONCURRENCY: "0", AGY_CLI_OAUTH_CONCURRENCY: "1.5" }, 4, 8],
+]) {
+  test(label + " import and OAuth limits keep concurrent accounts on their own routes", fixture(async ({ api, web, request, ok, calls }) => {
+    await api.configure(config)
+    const seen = new Map()
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    web.importFiles = async (_, [text], route) => {
+      const { id_token_email: user } = JSON.parse(text)
+      seen.set(user, route)
+      await gate
+      return [{ status: "added", user }]
+    }
+    const pending = []
+    try {
+      for (let i = 0; i < imports; i++) {
+        pending.push(request("accounts/import", { ...importBody(i), proxy_id: "px" + i }))
+      }
+      await waitFor(() => seen.size === imports)
+      pending.push(request("accounts/import", { ...importBody(imports), proxy_id: "direct" }))
+      await waiting(api, 1)
+      assert.equal(seen.size, imports)
+      const flows = await Promise.all(Array.from({ length: logins }, () => ok("oauth/start", choice)))
+      assert.equal((await request("oauth/start", choice)).status, 409)
+      assert.equal(calls.starts.length, logins)
+      await Promise.all(flows.map(f => ok("oauth/" + f.session_id + "/cancel", {})))
+      assert.equal(api.inUse(), true)
+      await assert.rejects(api.configure({ enabled: false }), { status: 409 })
+    } finally {
+      release()
+      await Promise.allSettled(pending)
+    }
+    for (const [i, response] of (await Promise.all(pending)).entries()) {
+      const user = i + "@x"
+      const id = i === imports ? "direct" : "px" + i
+      assert.equal(seen.get(user), id === "direct" ? id : "@" + id)
+      assert.equal(response.status, 200)
+      assert.equal(response.body.proxy_id, id)
+      assert.equal(response.body.results[0].user, user)
+      assert.equal(response.body.results[0].proxy_bound, true)
+    }
+    assert.equal(api.inUse(), false)
+  }, env))
+}
+
+test("overlapping imports wait locally, release canceled waiters and recheck the saved email", fixture(async ({ api, web, enrollment, request }) => {
+  await api.configure(config)
+  const prepare = enrollment.prepare
+  let saved = false, release
+  const gate = new Promise(resolve => { release = resolve })
+  const seen = []
+  enrollment.prepare = async id => {
+    const ctx = await prepare(id)
+    if (saved) ctx.before.set(account.user, account)
+    return ctx
+  }
+  web.importFiles = async (_, [text]) => {
+    const user = JSON.parse(text).id_token_email
+    seen.push(user)
+    if (user === account.user) {
+      await gate
+      saved = true
+    }
+    return [{ status: "added", user }]
+  }
+  const send = (record, signal) => request("accounts/import", { ...choice, files: [record] }, {}, signal)
+  const first = send(JSON.parse(file))
+  let byEmail, byToken, other
+  try {
+    await waitFor(() => seen.length === 1)
+    byEmail = send({ ...importBody(1).files[0], id_token_email: " A@X " })
+    const abort = new AbortController()
+    byToken = send({ ...JSON.parse(file), id_token_email: "other@x" }, abort.signal)
+    await waiting(api, 2)
+    other = request("accounts/import", importBody(2))
+    await waitFor(() => seen.length === 2)
+    assert.deepEqual(seen, [account.user, "2@x"])
+    assert.equal((await other).status, 200)
+    abort.abort()
+    assert.equal((await byToken).status, 499)
+    await waiting(api, 1)
+  } finally {
+    release()
+    await Promise.allSettled([first, byEmail, byToken, other])
+  }
+  assert.equal((await first).status, 200)
+  assert.equal((await byEmail).body.verification_proxy, "skipped")
+  assert.deepEqual(seen, [account.user, "2@x"])
+}))
 
 // Hold the leading import until the queue has been inspected. Number the input
 // files so duplicate deliveries or a change in ordering are observable.
@@ -317,32 +426,34 @@ async function heldImport({ web, request }, inspect, rejectId) {
   return { seen, responses: await Promise.all(pending) }
 }
 
-test("one import runs and ten wait FIFO; a rejected file does not stop or replay the queue", fixture(async context => {
+test("one import runs and forty wait FIFO; a rejected file does not stop or replay the queue", serialFixture(async context => {
   const { api, request, ok } = context
   await api.configure(config)
-  assert.equal((await api.configure()).queue_limit, 10)
+  assert.equal((await api.configure()).queue_limit, 40)
   const { seen, responses } = await heldImport(context, async submit => {
-    for (let i = 1; i <= 10; i++) {
+    for (let i = 1; i <= 40; i++) {
       submit(i)
       await waiting(api, i)
     }
-    assert.equal((await request("accounts/import", importBody(11), { authorization: "" })).status, 401)
-    const { status, body } = await request("accounts/import", importBody(11))
+    assert.equal((await request("accounts/import", importBody(41), { authorization: "" })).status, 401)
+    const { status, body } = await request("accounts/import", importBody(41))
     assert.equal(status, 409)
     assert.ok(typeof body.error === "string" && body.error.length)
     assert.equal(body.code, "import_queue_full")
-    assert.equal(body.queue_limit, 10)
-    assert.equal(body.queue_waiting, 10)
-    assert.equal((await request("oauth/start", choice)).status, 409)
+    assert.equal(body.queue_limit, 40)
+    assert.equal(body.queue_waiting, 40)
+    const { session_id } = await ok("oauth/start", choice)
+    assert.equal((await ok("oauth/" + session_id + "/cancel", {})).status, "canceled")
+    await assert.rejects(api.configure({ enabled: false }), { status: 409 })
     assert.deepEqual((await ok("accounts")).data, [account])
     assert.deepEqual((await ok("proxies")).data, [proxy])
   }, 3)
-  assert.deepEqual(seen, Array.from({ length: 11 }, (_, i) => i))
+  assert.deepEqual(seen, Array.from({ length: 41 }, (_, i) => i))
   assert.deepEqual(responses.map(r => r.status), seen.map(id => id === 3 ? 400 : 200))
   assert.equal((await api.configure()).queue_waiting, 0)
 }))
 
-test("live queue limit changes retain accepted requests and zero allows only an idle import", fixture(async context => {
+test("live queue limit changes retain accepted requests and zero allows only an idle import", serialFixture(async context => {
   const { api, request } = context
   const limit = queue_limit => api.configure({ section: "queue", queue_limit })
   await api.configure(config)
@@ -373,7 +484,7 @@ test("live queue limit changes retain accepted requests and zero allows only an 
   assert.equal(idle.responses[0].status, 200)
 }))
 
-test("a wait timeout removes the request while the first import is still running", fixture(async context => {
+test("a wait timeout removes the request while the first import is still running", serialFixture(async context => {
   const { api } = context
   await api.configure(config)
   await api.configure({ section: "queue", queue_limit: 1, queue_timeout_seconds: 1 })
@@ -391,31 +502,35 @@ test("a wait timeout removes the request while the first import is still running
   assert.match(responses[1].body.error, /未执行导入/)
 }))
 
-test("revocation rejects queued imports before they can reach the upstream", fixture(async ({ api, request, ok, calls }) => {
+test("revocation rejects queued imports before they can reach the upstream", serialFixture(async context => {
+  const { api, directory } = context
   await api.configure(config)
-  await ok("oauth/start", choice)
-  const pending = request("accounts/import", importBody(1))
-  await waiting(api, 1)
-  await api.configure({ enabled: false })
-  assert.equal((await pending).status, 401)
+  const { seen, responses } = await heldImport(context, async submit => {
+    submit(1)
+    await waiting(api, 1)
+    // Another instance revoked the key while the current one was draining.
+    await rm(join(directory, "onboarding.json"))
+  })
+  assert.equal(responses[1].status, 401)
   assert.equal((await api.configure()).queue_waiting, 0)
-  assert.deepEqual(calls.imports, [])
+  assert.deepEqual(seen, [0])
 }))
 
-test("shortening the wait applies to time already spent behind OAuth", fixture(async ({ api, request, ok, calls }) => {
+test("shortening the wait applies to time already spent behind another import", serialFixture(async context => {
+  const { api } = context
   await api.configure(config)
-  const start = await ok("oauth/start", choice)
-  const pending = request("accounts/import", importBody(1))
-  await waiting(api, 1)
-  await new Promise(resolve => setTimeout(resolve, 1050))
-  const saved = await api.configure({ section: "queue", queue_limit: 2, queue_timeout_seconds: 1 })
-  assert.equal(saved.queue_waiting, 0)
-  assert.equal((await pending).status, 504)
-  await ok("oauth/" + start.session_id + "/cancel", {})
-  assert.deepEqual(calls.imports, [])
+  const { seen, responses } = await heldImport(context, async submit => {
+    submit(1)
+    await waiting(api, 1)
+    await new Promise(resolve => setTimeout(resolve, 1050))
+    const saved = await api.configure({ section: "queue", queue_limit: 2, queue_timeout_seconds: 1 })
+    assert.equal(saved.queue_waiting, 0)
+  })
+  assert.equal(responses[1].status, 504)
+  assert.deepEqual(seen, [0])
 }))
 
-test("aborting a waiting import frees its place without reaching Web", fixture(async context => {
+test("aborting a waiting import frees its place without reaching Web", serialFixture(async context => {
   const { api } = context
   await api.configure(config)
   await api.configure({ section: "queue", queue_limit: 1 })
@@ -433,7 +548,7 @@ test("aborting a waiting import frees its place without reaching Web", fixture(a
   assert.equal(responses[2].status, 200)
 }))
 
-test("one pending OAuth flow owns the selected proxy and its callback finishes only once", fixture(async ({ api, request, ok, calls }) => {
+test("a waiting OAuth flow allows file imports and its callback finishes only once", fixture(async ({ api, request, ok, calls }) => {
   await api.configure(config)
   const start = await ok("oauth/start", choice)
   assert.equal(start.status, "waiting")
@@ -442,16 +557,14 @@ test("one pending OAuth flow owns the selected proxy and its callback finishes o
   assert.ok(start.session_id)
   const path = "oauth/" + start.session_id
   assert.equal((await ok(path)).status, "waiting")
-  assert.equal((await request("oauth/start", choice)).status, 409)
-  const pending = request("accounts/import", { ...choice, files: [file] })
-  await waiting(api, 1)
+  await ok("accounts/import", { ...choice, files: [file] })
   assert.equal((await ok(path)).status, "waiting")
-  assert.deepEqual(calls.imports, [])
+  assert.deepEqual(calls.imports, [["agy-cli", [file], "@px1"]])
   assert.deepEqual(calls.starts, ["@px1"])
   const callback = () => request(path + "/callback", { code: "private-code" })
   const replies = await Promise.all([callback(), callback()])
   assert.ok(replies.some(r => r.status === 200))
-  assert.equal((await pending).status, 200)
+  assert.ok(replies.every(r => r.status === 200 || r.status === 409))
   const done = await ok(path)
   assert.equal(done.status, "done")
   assert.equal(api.inUse(), false)
@@ -459,7 +572,79 @@ test("one pending OAuth flow owns the selected proxy and its callback finishes o
   assert.equal(done.proxy_bound, true)
   await callback()
   assert.deepEqual(calls.callbacks, [["native1", "private-code"]])
-  assert.deepEqual(calls.bindings, [["@px1", [account.user], true], ["@px1", [account.user], false]])
+  assert.deepEqual(calls.bindings, [["@px1", [account.user], false], ["@px1", [account.user], true]])
+}))
+
+test("concurrent callbacks keep each code, proxy and final result with its own session", fixture(async ({ api, ok, web, calls }) => {
+  await api.configure(config)
+  const a = "oauth/" + (await ok("oauth/start", choice)).session_id
+  const b = "oauth/" + (await ok("oauth/start", { proxy_id: "direct" })).session_id
+  assert.notEqual(a, b)
+  // Keep one callback inside Web while the other finishes.
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const callback = web.callback
+  web.callback = async (id, value) => {
+    await callback(id, value)
+    if (id === "native1") await gate
+  }
+  const pending = ok(a + "/callback", { code: "private-first" })
+  try {
+    await waitFor(() => calls.callbacks.length === 1)
+    await assert.rejects(api.configure({ enabled: false }), { status: 409 })
+    const second = await ok(b + "/callback", { code: "private-second" })
+    assert.equal(second.user, "b@x")
+    assert.equal(second.proxy_id, "direct")
+    assert.deepEqual(await ok(b + "/cancel", {}), second)
+    assert.equal(api.inUse(), true)
+  } finally { release() }
+  const first = await pending
+  assert.equal(first.user, account.user)
+  assert.equal(first.proxy_id, "px1")
+  assert.deepEqual(await ok(a), first)
+  assert.equal(api.inUse(), false)
+  assert.deepEqual(calls.callbacks, [["native1", "private-first"], ["native2", "private-second"]])
+  assert.deepEqual(calls.bindings, [["direct", ["b@x"], true], ["@px1", [account.user], true]])
+  assert.deepEqual(calls.cancellations, [])
+}))
+
+test("starts reserve eight slots before Web replies and revocation releases every pending flow", fixture(async ({ api, request, ok, calls, web }) => {
+  await api.configure(config)
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const start = web.start
+  web.start = async value => {
+    const result = await start(value)
+    if (calls.starts.length <= 8) await gate
+    return result
+  }
+  const pending = Array.from({ length: 8 }, () => request("oauth/start", choice))
+  try {
+    await waitFor(() => calls.starts.length === 8)
+    assert.equal((await request("oauth/start", choice)).status, 409)
+    assert.equal(calls.starts.length, 8)
+  } finally { release() }
+  const starts = await Promise.all(pending)
+  assert.ok(starts.every(r => r.status === 200))
+  assert.equal(new Set(starts.map(r => r.body.session_id)).size, 8)
+  const path = "oauth/" + starts[0].body.session_id
+  assert.equal((await ok(path + "/cancel", {})).status, "canceled")
+  await ok("oauth/start", choice)
+  assert.equal((await ok(path)).status, "canceled")
+  await api.configure({ enabled: false })
+  assert.deepEqual(calls.cancellations.sort(), Array.from({ length: 9 }, (_, i) => "native" + (i + 1)))
+  assert.equal(api.inUse(), false)
+}))
+
+test("a missing upstream login clears only that session", fixture(async ({ api, request, ok, calls, flows }) => {
+  await api.configure(config)
+  const a = await ok("oauth/start", choice)
+  const b = await ok("oauth/start", choice)
+  flows.delete("native1")
+  assert.equal((await request("oauth/" + a.session_id)).status, 404)
+  assert.equal((await ok("oauth/" + b.session_id)).status, "waiting")
+  await api.configure({ enabled: false })
+  assert.deepEqual(calls.cancellations, ["native2"])
 }))
 
 test("installing flows accept a redirect URL only after the login is waiting", fixture(async ({ api, request, ok, flow, calls }) => {
@@ -468,6 +653,8 @@ test("installing flows accept a redirect URL only after the login is waiting", f
   const start = await ok("oauth/start", choice)
   const path = "oauth/" + start.session_id
   assert.equal(start.status, "installing")
+  assert.equal((await request("oauth/start", choice)).status, 409)
+  assert.deepEqual(calls.starts, ["@px1"])
   const url = "https://accounts.google.com/callback?code=private-code&state=test"
   assert.equal((await request(path + "/callback", { url })).status, 409)
   assert.equal((await request("oauth/not-current/callback", { url })).status, 404)
@@ -496,28 +683,25 @@ test("cancellation stops the waiting Web sign-in and prevents callback replay", 
   await api.configure(config)
   const { session_id } = await ok("oauth/start", choice)
   const path = "oauth/" + session_id
-  const pending = request("accounts/import", importBody(1))
-  await waiting(api, 1)
-  assert.deepEqual(calls.imports, [])
   assert.equal((await ok(path + "/cancel", {})).status, "canceled")
-  assert.equal((await pending).status, 200)
   await request(path + "/callback", { code: "private-code" })
   assert.deepEqual(calls.cancellations, ["native1"])
   assert.deepEqual(calls.callbacks, [])
-  assert.deepEqual(calls.bindings, [["@px1", [account.user], false]])
+  assert.deepEqual(calls.bindings, [])
 }))
 
 test("file import binds only successful users and hides credentials and opaque errors", fixture(async ({ api, calls, ok }) => {
   await api.configure(config)
   const files = [file, JSON.stringify({ token: { refresh_token: "private-second" }, id_token_email: "b@x" })]
-  const { results } = await ok("accounts/import", { ...choice, files })
+  const { results, verification_proxy } = await ok("accounts/import", { ...choice, files })
+  assert.equal(verification_proxy, "requested")
   assert.equal(results.length, 2)
   assert.equal(results[0].status, "added")
   assert.equal(results[0].user, account.user)
   assert.equal(results[0].proxy_bound, true)
   assert.equal(results[1].status, "failed")
   assert.notEqual(results[1].proxy_bound, true)
-  assert.deepEqual(calls.imports, [["agy-cli", files]])
+  assert.deepEqual(calls.imports, [["agy-cli", files, "@px1"]])
   assert.deepEqual(calls.bindings, [["@px1", [account.user], false]])
 }))
 
@@ -587,4 +771,18 @@ test("the file endpoint rejects pasted callback URLs and oversized account lists
   }
   assert.deepEqual(calls.imports, [])
   assert.deepEqual(calls.bindings, [])
+}))
+
+test("a failed version check blocks upstream enrollment, not queries or existing accounts", fixture(async ({ api, web, enrollment, ok, request, calls }) => {
+  await api.configure(config)
+  web.verifyEnrollment = async () => { throw Object.assign(new Error("需要升级"), { status: 409 }) }
+  assert.equal((await request("oauth/start", choice)).status, 409)
+  assert.equal((await request("accounts/import", importBody(1))).status, 409)
+  assert.equal(api.inUse(), false)
+  assert.deepEqual((await ok("accounts")).data, [account])
+  const prepare = enrollment.prepare
+  enrollment.prepare = async id => ({ ...await prepare(id), before: new Map([[account.user, account]]) })
+  assert.equal((await ok("accounts/import", { ...choice, files: [file] })).verification_proxy, "skipped")
+  assert.deepEqual(calls.starts, [])
+  assert.deepEqual(calls.imports, [])
 }))

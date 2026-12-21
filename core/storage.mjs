@@ -9,11 +9,13 @@ const readable = new Set([...writable, "logins.json", "plugin-auth.json", "plugi
 const missing = "missing"
 const failure = (message, status = 503) => Object.assign(new Error(message), { status })
 const conflict = () => failure("配置已被修改或正在保存，请刷新后重试。", 409)
+// Only mark revision mismatches known to precede any file exchange.
+const staleSnapshot = () => Object.assign(conflict(), { staleSnapshot: true })
 const unavailable = () => failure("配置文件不可用，请检查格式、文件类型和读写权限。")
 const hash = bytes => bytes == null ? missing : createHash("sha256").update(bytes).digest("hex")
 const record = v => v !== null && typeof v === "object" && !Array.isArray(v)
 
-async function contents(path) {
+async function contents(path, attempt = 0) {
   let file
   try {
     file = await open(path, fs.O_RDONLY | fs.O_NOFOLLOW | fs.O_NONBLOCK)
@@ -23,6 +25,12 @@ async function contents(path) {
   }
   try {
     const info = await file.stat()
+    // A host rename can unlink the opened generation before fstat.
+    // Allow a burst of completed logins to settle. Never read unlinked bytes.
+    if (info.nlink === 0 && attempt < 3) {
+      await new Promise(resolve => setTimeout(resolve, 5 * (attempt + 1)))
+      return contents(path, attempt + 1)
+    }
     if (!info.isFile() || info.nlink !== 1) throw unavailable()
     return await file.readFile()
   } finally {
@@ -104,9 +112,10 @@ async function install(dir, file, old, next, api, dependencies) {
     cleanup = true
     // A proxy selection also depends on the account slots and the named proxy list.
     for (const [name, revision] of Object.entries(dependencies)) {
-      if (!readable.has(name) || hash(await contents(at(name))) !== revision) throw conflict()
+      if (!readable.has(name)) throw conflict()
+      if (hash(await contents(at(name))) !== revision) throw staleSnapshot()
     }
-    if (hash(await contents(at(file))) !== expected) throw conflict()
+    if (hash(await contents(at(file))) !== expected) throw staleSnapshot()
     if (!renameToLive(old === null ? NOREPLACE : EXCHANGE)) {
       if (hash(await contents(at(file))) !== expected) throw conflict()
       throw failure("文件系统不支持安全替换，配置未保存。")
@@ -170,7 +179,7 @@ export function createStore(directory) {
         // LOCK_EX | LOCK_NB. Closing this descriptor releases the lock.
         if (api.flock(dir.fd, 6) !== 0) throw conflict()
         const old = await contents("/proc/self/fd/" + dir.fd + "/" + name)
-        if (hash(old) !== revision) throw conflict()
+        if (hash(old) !== revision) throw staleSnapshot()
         const value = old === null ? {} : decode(name, old, true)
         const before = JSON.stringify(value)
         mutating = true

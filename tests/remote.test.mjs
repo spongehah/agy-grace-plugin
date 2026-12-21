@@ -37,11 +37,14 @@ const fixture = run => async () => {
   const enrollment = {
     async withPins(provider, items) { return items.map(item => ({ ...item, pin: null })) },
     async accounts(query) { state.reads++; state.query = query; return listing },
-    async prepare(proxyId) { return { provider: "agy-cli", proxyId, before: new Map() } },
+    async prepare(proxyId) {
+      return { provider: "agy-cli", proxyId, choice: proxyId === "direct" ? proxyId : "@" + proxyId, before: new Map() }
+    },
   }
   const make = () => createExternalAPI(enrollment, {
     directory, port: 3487, sessionKey, isCurrent: async () => state.current,
-    webFactory: () => ({ async verify() {}, importFiles: state.importFiles }),
+    env: { AGY_CLI_IMPORT_CONCURRENCY: "2" },
+    webFactory: () => ({ async verify() {}, async verifyEnrollment() {}, importFiles: state.importFiles }),
   })
   const api = make()
   const reserved = occupy()
@@ -89,8 +92,8 @@ remote("both listeners share queue slots and a disconnected caller never reaches
   const seen = []
   let release, serve
   const gate = new Promise(resolve => { release = resolve })
-  state.importFiles = async (_, [file]) => {
-    seen.push(JSON.parse(file).serial)
+  state.importFiles = async (_, [file], proxy) => {
+    seen.push([JSON.parse(file).serial, proxy])
     await gate
     return []
   }
@@ -99,7 +102,7 @@ remote("both listeners share queue slots and a disconnected caller never reaches
   const send = (target, serial, signal) => fetch("http://127.0.0.1:" + target + "/v1/agy/accounts/import", {
     method: "POST", proxy: null, keepalive: false, signal: signal ?? AbortSignal.timeout(4500),
     headers: { ...auth, "content-type": "application/json" },
-    body: JSON.stringify({ proxy_id: "direct", files: [{ serial, token: { refresh_token: "synthetic" } }] }),
+    body: JSON.stringify({ proxy_id: serial ? "px" + serial : "direct", files: [{ serial, token: { refresh_token: "synthetic" + serial } }] }),
   })
   async function wait(check) {
     const deadline = Date.now() + 1500
@@ -113,6 +116,8 @@ remote("both listeners share queue slots and a disconnected caller never reaches
     await api.configure({ section: "queue", queue_limit: 1 })
     const first = send(port, 0)
     await wait(() => seen.length === 1)
+    const second = send(local.port, 4)
+    await wait(() => seen.length === 2)
     const controller = new AbortController()
     const aborted = send(port, 1, controller.signal).catch(() => null)
     await wait(config => config.queue_waiting === 1)
@@ -126,8 +131,9 @@ remote("both listeners share queue slots and a disconnected caller never reaches
     await Bun.sleep(1200)
     release()
     assert.equal((await first).status, 200)
+    assert.equal((await second).status, 200)
     assert.equal((await next).status, 200)
-    assert.deepEqual(seen, [0, 3])
+    assert.deepEqual(seen, [[0, "direct"], [4, "@px4"], [3, "@px3"]])
   } finally {
     release()
     await local.stop(true)

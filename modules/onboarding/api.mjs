@@ -48,9 +48,10 @@ function proxyChoice(body) {
 }
 
 // Use an opaque Grace session ID, never a caller-supplied Magpie flow ID.
-// A second OAuth authorization would cancel the first inside agy itself.
-export function createAccountAPI(enrollment, web, webKey) {
-  let flow
+export function createAccountAPI(enrollment, web, webKey, maxFlows) {
+  const flows = new Map()
+  let starting = 0
+
   // HTTP errors, terminal OAuth states and individual file failures use the
   // same credential filter. Never retain the submitted files in a session.
   async function upstream(ctx, request, secrets = []) {
@@ -66,23 +67,38 @@ export function createAccountAPI(enrollment, web, webKey) {
     return diagnostic(source, [webKey, source?.user, ...secrets], ctx.maskProxy)
   }
 
-  function active() {
-    if (flow && Date.now() >= flow.expires) flow = null
-    return flow && !flow.final
+  function pending() {
+    const result = []
+    for (const flow of flows.values()) {
+      if (!flow.busy && Date.now() >= flow.expires) remove(flow)
+      else if (!flow.final) result.push(flow)
+    }
+    return result
+  }
+
+  function remove(flow) {
+    clearTimeout(flow.timer)
+    flows.delete(flow.id)
+  }
+
+  // Keep terminal replies for idempotent reads without retaining credentials.
+  function expireLater(flow) {
+    clearTimeout(flow.timer)
+    flow.expires = Date.now() + flowLifetime
+    flow.timer = setTimeout(() => {
+      if (!flow.busy) remove(flow)
+    }, flowLifetime)
+    flow.timer.unref?.()
   }
 
   async function discard() {
-    if (active()) await web.cancel(flow.native).catch(() => {})
-    flow = null
+    const waiting = pending()
+    for (const flow of flows.values()) remove(flow)
+    await Promise.allSettled(waiting.map(flow => web.cancel(flow.native)))
   }
 
-  async function status() {
-    try { return await upstream(flow.ctx, () => web.status(flow.native), [flow.native]) }
-    catch (error) {
-      // Web restarts and logins started outside Grace can invalidate the flow.
-      if (error.status === 404) flow = null
-      throw error
-    }
+  async function status(flow) {
+    return upstream(flow.ctx, () => web.status(flow.native), [flow.native])
   }
 
   async function bindings(ctx, users, oauth) {
@@ -93,12 +109,13 @@ export function createAccountAPI(enrollment, web, webKey) {
     catch { return new Map() }
   }
 
-  async function report(state, submitted, callbackError) {
+  async function report(flow, state, submitted, callbackError) {
     if (!state || state.id !== flow.native || (state.agent && state.agent !== flow.ctx.provider)) {
       throw problem("登录状态与发起的会话不符", 502)
     }
     const out = { session_id: flow.id, status: state.state, proxy_id: flow.ctx.proxyId }
     if (state.state === "waiting" || state.state === "installing") {
+      flow.installing = state.state === "installing"
       if (state.url) {
         let url
         try { url = new URL(state.url) } catch { throw problem("授权链接无效", 502) }
@@ -125,34 +142,61 @@ export function createAccountAPI(enrollment, web, webKey) {
     } else if (state.state !== "canceled") throw problem("无法识别登录状态", 502)
     flow.final = out
     flow.ctx = null
-    flow.expires = Date.now() + flowLifetime
+    expireLater(flow)
     return out
   }
 
   async function start(body) {
-    if (active()) throw problem("已有 agy-cli 登录等待完成，请先完成或取消", 409)
-    const ctx = await enrollment.prepare(proxyChoice(body), true)
-    const state = await upstream(ctx, () => web.start(ctx.choice))
-    if (!state?.id) throw problem(reason(ctx, state) || "未取得登录会话", 502)
-    flow = { id: randomUUID(), native: state.id, ctx, expires: Date.now() + flowLifetime }
-    try { return await report(state) }
-    catch (error) {
-      await discard()
+    const waiting = pending()
+    if (waiting.some(flow => flow.installing)) throw problem("agy-cli 仍在安装，请稍后再发起登录", 409)
+    if (starting + waiting.length >= maxFlows) throw problem("已有 " + maxFlows + " 个授权正在进行，请先完成或取消其中一个", 409)
+    // Reserve before the first await so simultaneous starts share the limit.
+    starting++
+    let flow
+    try {
+      const ctx = await enrollment.prepare(proxyChoice(body), true)
+      await web.verifyEnrollment()
+      const state = await upstream(ctx, () => web.start(ctx.choice))
+      if (!state?.id) throw problem(reason(ctx, state) || "未取得登录会话", 502)
+      flow = { id: randomUUID(), native: state.id, ctx }
+      const result = await report(flow, state)
+      if (!flow.final) expireLater(flow)
+      flows.set(flow.id, flow)
+      return result
+    } catch (error) {
+      if (flow) await web.cancel(flow.native).catch(() => {})
       throw error
-    }
+    } finally { starting-- }
   }
 
   async function session(id, action, body) {
-    active()
-    if (!flow || id !== flow.id) throw notFound()
+    const flow = flows.get(id)
+    if (!flow) throw notFound()
+    if (flow.busy) throw problem("该登录会话正在处理中，请稍后查询状态", 409)
+    if (Date.now() >= flow.expires) {
+      remove(flow)
+      throw notFound()
+    }
     if (flow.final) return flow.final
+    flow.busy = true
+    try { return await advance(flow, action, body) }
+    catch (error) {
+      if (error.status === 404) remove(flow)
+      throw error
+    } finally {
+      flow.busy = false
+      if (Date.now() >= flow.expires) remove(flow)
+    }
+  }
+
+  async function advance(flow, action, body) {
     if (action === "cancel") {
       await upstream(flow.ctx, () => web.cancel(flow.native), [flow.native])
     } else if (action === "callback") {
       const raw = body.code ?? body.url
       if (typeof raw !== "string" || !raw.trim() || /[\r\n\0]/.test(raw.trim()) ||
           Buffer.byteLength(JSON.stringify({ url: raw })) > 16384) throw problem("请提交单行授权码或回调地址")
-      const before = await report(await status())
+      const before = await report(flow, await status(flow))
       if (before.status === "installing") throw problem("agy-cli 仍在安装，请稍后提交", 409)
       if (before.status !== "waiting") return before
       if (!before.auth_url) throw problem("授权链接尚未生成，请稍后提交", 409)
@@ -160,20 +204,20 @@ export function createAccountAPI(enrollment, web, webKey) {
       try { await upstream(flow.ctx, () => web.callback(flow.native, raw.trim()), [flow.native, raw.trim()]) }
       catch (error) {
         // A refused code can both fail the HTTP call and finish the flow.
-        const current = await status()
+        const current = await status(flow)
         if (current.state === "waiting") throw error
-        return report(current, raw.trim(), error.status ? error.message : undefined)
+        return report(flow, current, raw.trim(), error.status ? error.message : undefined)
       }
-      return report(await status(), raw.trim())
+      return report(flow, await status(flow), raw.trim())
     }
-    return report(await status())
+    return report(flow, await status(flow))
   }
 
   function planImport(body) {
     const proxy = proxyChoice(body)
     const secrets = []
-    const records = importRecords(body.files, secrets)
-    return { proxy, records, secrets }
+    const { records, keys } = importRecords(body.files, secrets)
+    return { proxy, records, secrets, keys }
   }
 
   async function importAccounts({ proxy, records, secrets }, signal, localOnly) {
@@ -194,10 +238,13 @@ export function createAccountAPI(enrollment, web, webKey) {
     // Stop before dispatch, but always reconcile an import once submitted.
     if (signal.aborted) throw disconnected()
     if (files.length && localOnly) return null
-    if (files.length && active()) throw problem("请先完成或取消正在进行的授权", 409)
-    checkSize(files)
-    // The native import endpoint rejects proxy overrides for plugin accounts.
-    const rows = files.length ? await upstream(ctx, () => web.importFiles(ctx.provider, files), secrets) : []
+    // One batch, one explicit verification route. Never retry without it.
+    checkSize(files, ctx.choice, ctx.provider)
+    if (files.length) {
+      await web.verifyEnrollment()
+      if (signal.aborted) throw disconnected()
+    }
+    const rows = files.length ? await upstream(ctx, () => web.importFiles(ctx.provider, files, ctx.choice), secrets) : []
     const remote = rows.map(row => {
       const status = ["added", "updated", "exists"].includes(row?.status) ? row.status : "failed"
       if (status === "failed") return { status, user: "", error: reason(ctx, row, secrets) || "账号导入失败" }
@@ -228,7 +275,7 @@ export function createAccountAPI(enrollment, web, webKey) {
       return { status, ...confirmed.get(key), proxy_bound: false,
         error: status === "exists" ? "账号已存在，未能确认代理绑定，请核对" : "已导入，未能确认代理绑定，请核对" }
     })
-    return { provider: ctx.provider, proxy_id: ctx.proxyId, verification_proxy: files.length ? "provider_default" : "skipped", results }
+    return { provider: ctx.provider, proxy_id: ctx.proxyId, verification_proxy: files.length ? "requested" : "skipped", results }
   }
 
   async function handle(req, path) {
@@ -239,5 +286,5 @@ export function createAccountAPI(enrollment, web, webKey) {
     if (!match || req.method !== (match[2] ? "POST" : "GET")) throw notFound()
     return session(match[1], match[2], match[2] === "callback" ? await readBody(req) : null)
   }
-  return { handle, active, discard, planImport, importAccounts, authorizationUntil: () => active() ? flow.expires : 0 }
+  return { handle, discard, planImport, importAccounts, active: () => starting > 0 || pending().length > 0 }
 }

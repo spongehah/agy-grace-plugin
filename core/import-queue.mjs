@@ -5,11 +5,14 @@ const validLimit = n => Number.isSafeInteger(n) && n >= 0
 const validTimeout = n => Number.isInteger(n) && n >= 1 && n <= 86400
 export const disconnected = () => problem("客户端已断开，本次文件导入未执行", 499)
 
-// A single writer serves both listeners. Only imports wait for it; OAuth
-// callbacks must be able to finish the session blocking the queue.
-export function createImportQueue(directory, authorizationUntil) {
+// Both listeners share the same request slots. agy-cli applies its own
+// account-level bound across all batches that reach Web.
+export function createImportQueue(directory, concurrency) {
   const waiting = []
-  let running = false, timer, limit = 10, timeout = 300
+  const active = new Set()
+  let running = 0, locked = false, timer, limit = 40, timeout = 300
+  const busy = () => locked || running > 0
+  const available = () => !locked && running < concurrency
   const ready = readPrivate(directory, filename).then(raw => {
     if (!raw) return
     try {
@@ -34,8 +37,8 @@ export function createImportQueue(directory, authorizationUntil) {
     return { queue_limit: limit, queue_timeout_seconds: timeout, queue_waiting: waiting.length }
   }
 
-  function take() {
-    const next = waiting.shift()
+  function take(index = 0) {
+    const [next] = waiting.splice(index, 1)
     next.signal.removeEventListener("abort", next.abort)
     return next
   }
@@ -49,34 +52,51 @@ export function createImportQueue(directory, authorizationUntil) {
       const error = problem("文件导入排队已超时（等待上限 " + timeout + " 秒）。本次请求已出队，未执行导入，请稍后重试。", 504)
       take().reject(Object.assign(error, { code: "import_queue_timeout", queue_timeout_seconds: timeout }))
     }
-    if (!waiting.length) return
-    const until = running ? 0 : authorizationUntil()
-    if (!running && !until) {
-      const next = take()
-      exclusive(next.task).then(next.resolve, next.reject)
+    if (!waiting.length) return active
+    // Preserve order for overlapping identities, while letting independent
+    // requests use a free slot even when an earlier request is blocked.
+    const blocked = available() ? new Set(active) : active
+    for (let i = 0; i < waiting.length && available();) {
+      const entry = waiting[i]
+      const conflict = entry.keys.some(key => blocked.has(key))
+      for (const key of entry.keys) blocked.add(key)
+      if (conflict) { i++; continue }
+      take(i)
+      run(entry.keys, entry.task).then(entry.resolve, entry.reject)
     }
     if (waiting.length) {
       const expires = waiting[0].since + timeout * 1000
-      const wake = until ? Math.min(until, expires) : expires
-      timer = setTimeout(drain, Math.max(1, wake - now))
+      timer = setTimeout(drain, Math.max(1, expires - now))
     }
+    return blocked
   }
 
-  async function exclusive(task) {
-    if (running) throw problem("当前正在处理另一个录入请求或更新对外 API 配置。本次操作未执行，仅文件导入支持排队，请稍后重试。", 409)
-    running = true
+  async function run(keys, task) {
+    running++
+    for (const key of keys) active.add(key)
     try { return await task() }
     finally {
-      running = false
+      for (const key of keys) active.delete(key)
+      running--
       drain()
     }
   }
 
-  async function submit(signal, task, onWait) {
+  async function exclusive(task) {
+    if (busy()) throw problem("正在导入账号或更新对外 API 配置，请稍后重试。", 409)
+    locked = true
+    try { return await task() }
+    finally {
+      locked = false
+      drain()
+    }
+  }
+
+  async function submit(keys, signal, task, onWait) {
     await ready
     if (signal.aborted) throw disconnected()
-    if (waiting.length) drain()
-    if (!running && !waiting.length && !authorizationUntil()) return exclusive(task)
+    const blocked = waiting.length ? drain() : active
+    if (available() && !keys.some(key => blocked.has(key))) return run(keys, task)
     if (waiting.length >= limit) {
       const reason = limit === 0 ? "当前正在处理其他操作，已关闭文件导入排队" : "文件导入等待队列已满"
       const error = problem(reason + "（当前等待 " + waiting.length + " 个，上限 " + limit + " 个）。本次请求未入队，也未执行导入，请稍后重试。", 409)
@@ -84,7 +104,7 @@ export function createImportQueue(directory, authorizationUntil) {
     }
     onWait()
     return new Promise((resolve, reject) => {
-      const entry = { signal, task, resolve, reject, since: Date.now() }
+      const entry = { keys, signal, task, resolve, reject, since: Date.now() }
       entry.abort = () => {
         const index = waiting.indexOf(entry)
         if (index < 0) return
@@ -97,5 +117,5 @@ export function createImportQueue(directory, authorizationUntil) {
       drain()
     })
   }
-  return { settings, submit, exclusive, busy: () => running, inUse: () => running || waiting.length > 0 }
+  return { settings, submit, exclusive, busy, inUse: () => busy() || waiting.length > 0 }
 }

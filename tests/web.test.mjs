@@ -59,7 +59,7 @@ test("verification performs a fresh form login and reuses only Magpie's cookie f
   assert.deepEqual(await web.status(flow.id), flow)
   assert.equal(await web.callback(flow.id, "private-code"), undefined)
   assert.equal(await web.cancel(flow.id), undefined)
-  assert.deepEqual(await web.importFiles("agy-cli-plugin", files), results)
+  assert.deepEqual(await web.importFiles("agy-cli-plugin", files, "@jp"), results)
   await web.verify()
   assert.deepEqual(calls.map(c => [c.method, c.url.slice(root.length)]), [
     ["POST", "/_magpie/sign-in"], ["GET", "/api/providers"],
@@ -82,7 +82,18 @@ test("verification performs a fresh form login and reuses only Magpie's cookie f
   }
   assert.deepEqual(JSON.parse(calls[2].body), { provider: "agy-cli", method: 1, inputs: {}, proxy: "@jp" })
   assert.deepEqual(JSON.parse(calls[4].body), { url: "private-code" })
-  assert.deepEqual(JSON.parse(calls[6].body), { agent: "agy-cli-plugin", files })
+  assert.deepEqual(JSON.parse(calls[6].body), { agent: "agy-cli-plugin", files, proxy: "@jp" })
+})
+
+test("file verification uses the requested route only in the JSON body and never retries without it", async () => {
+  for (const proxy of ["direct", "socks5h://raw-secret:private-code@proxy.example:1080"]) {
+    const { web, calls } = fixture(login(), Response.json({ error: "unsupported proxy " + proxy }, { status: 400 }))
+    await assert.rejects(web.importFiles("agy-cli", ["{}"], proxy), safe)
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1].proxy, null)
+    assert.equal(calls[1].url, root + "/api/signin/import")
+    assert.deepEqual(JSON.parse(calls[1].body), { agent: "agy-cli", files: ["{}"], proxy })
+  }
 })
 
 test("auth fails closed on bad credentials, redirects, missing cookies and malformed verification", async () => {
@@ -129,7 +140,7 @@ test("ambiguous mutations are never replayed, redirected or returned as raw erro
     assert.equal(calls.length, 2)
   }
   const { web, calls } = fixture(login(), Response.json({ error: "raw-secret" }))
-  await assert.rejects(web.importFiles("agy-cli", ["{}"]), safe)
+  await assert.rejects(web.importFiles("agy-cli", ["{}"], "direct"), safe)
   assert.equal(calls.length, 2)
 })
 
@@ -174,7 +185,7 @@ test("a Web 400 never forwards an HTML page or arbitrary response fields", async
     Response.json({ debug: "raw-secret", trace: "untrusted-details" }, { status: 400 }),
   ]) {
     const { web } = fixture(login(), response)
-    await assert.rejects(web.importFiles("agy-cli", ["{}"]), error => {
+    await assert.rejects(web.importFiles("agy-cli", ["{}"], "direct"), error => {
       assert.equal(error.status, 400)
       assert.doesNotMatch(error.message, /<html|<body|untrusted-details/i)
       return safe(error)
@@ -184,9 +195,42 @@ test("a Web 400 never forwards an HTML page or arbitrary response fields", async
 
 test("untrusted session paths and other providers cannot dispatch requests", async () => {
   const { web, calls } = fixture()
-  await assert.rejects(web.importFiles("agy-tui", ["{}"]), safe)
+  await assert.rejects(web.importFiles("agy-cli", ["{}"]), safe)
+  await assert.rejects(web.importFiles("agy-tui", ["{}"], "direct"), safe)
   await assert.rejects(web.status("../providers"), safe)
   await assert.rejects(web.cancel("x?key=raw-secret"), safe)
   await assert.rejects(web.callback("abc/cancel", "private-code"), safe)
   assert.equal(calls.length, 0)
+})
+
+test("enrollment checks the active plugin's installed release once per Web client", async () => {
+  const versions = (host, plugin, off = false) => [
+    Response.json({ version: host, private: "raw-secret" }),
+    Response.json({ plugins: [{ pid: "agy-cli", spec: "active" }] }),
+    Response.json({ plugins: [
+      { spec: "other", version: "9.0.0" },
+      { spec: "active", version: plugin, latest: "9.0.0", off },
+    ] }),
+  ]
+  for (const invalid of [
+    versions("0.1.7014", "0.1.275"), versions("dev", "0.1.275"),
+    versions("0.1.7015", "0.1.274"), versions("0.1.7015", undefined),
+    versions("0.1.7015", "0.1.275", true),
+  ]) {
+    const { web, calls } = fixture(login(), ...invalid, ...versions("v0.1.7015", "0.1.275"))
+    await assert.rejects(web.verifyEnrollment(), { status: 409 })
+    await Promise.all([web.verifyEnrollment(), web.verifyEnrollment()])
+    await web.verifyEnrollment()
+    assert.equal(calls.length, 7)
+    assert.ok(calls.slice(1).every(call => call.method === "GET"))
+  }
+  await fixture(login(), ...versions("0.2.0", "1.0.0")).web.verifyEnrollment()
+})
+
+test("simultaneous cold starts never replace a CLI installation", async () => {
+  const { web, calls } = fixture(login(), Response.json({ ...flow, state: "installing" }))
+  const first = web.start("direct")
+  await assert.rejects(web.start("@jp"), { status: 409 })
+  assert.equal((await first).state, "installing")
+  assert.equal(calls.length, 2)
 })

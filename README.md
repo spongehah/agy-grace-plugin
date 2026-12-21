@@ -58,7 +58,9 @@ magpie plugin add "$PWD/local-plugins/agy-grace-plugin"
 
 ### 文件导入等待队列
 
-需要交给 Magpie Web 的请求共用一个[文件导入队列](docs/api/agy/accounts.md#排队与重试)，本机和远程入口均适用。队列每次执行 1 个请求，默认另有 10 个等待位置。每个等待请求占一个位置，与文件数和账号数无关。整批都能按邮箱匹配本机已有账号时，插件直接在本机处理，无需排队。
+本机和远程入口共用一个[文件导入队列](docs/api/agy/accounts.md#排队与重试)。默认可同时向 Magpie Web 提交 4 个独立请求，各用各自的代理。agy-cli 默认在所有请求间共享 4 个账号验证名额。可通过[环境变量](docs/api/README.md#录入并发)调整并发上限。
+
+默认另有 40 个等待位置，升级后保留已保存的队列上限。每个等待请求占一个位置，与文件数和账号数无关。整批都能按邮箱匹配本机已有账号时，插件直接在本机处理，无需排队。
 
 在「插件设置 → 文件导入等待队列」中调整以下两项，点击「保存队列设置」后立即生效，无需重启。设置保存在服务用户的 `~/.config/agy-grace-plugin/queue.json`。
 
@@ -71,9 +73,11 @@ magpie plugin add "$PWD/local-plugins/agy-grace-plugin"
 
 默认仅本机可访问。若需跨服务器调用，可在此处设置网卡 IPv4 地址和独立的远程 API 端口。远程端口仅提供 `/v1/agy/` 下的接口，使用明文 HTTP。请限制访问来源，并使用 VPN 或 HTTPS 反向代理，详见[跨服务器访问](docs/api/README.md#跨服务器访问)。
 
+**录入版本要求** 发起 OAuth 或将文件交给宿主验证，需要 Magpie 0.1.7015 及以上，并启用 agy-cli 0.1.275 及以上。默认最多可同时进行 8 个独立的 [OAuth 授权](docs/api/agy/accounts.md#oauth-新增账号)，与文件导入互不占用名额。
+
 **升级提醒** 依赖 `GET /v1/agy/accounts` 一次返回全部账号的程序需改为[分页查询](docs/api/agy/accounts.md#账号筛选与分页)。默认每页 100 个账号。查询单个账号时可按原登录名、Grace 账号 ID 或网关 `pin` 精确筛选。
 
-[agy-cli 账号接口](docs/api/agy/accounts.md)支持选择已有代理或随请求提交代理信息。插件在确认账号后才新增或更名代理。按 `id_token_email` [匹配本机已有账号](docs/api/agy/accounts.md#去重与重复导入)时，会直接应用代理选择，跳过新令牌的验证和替换。需要校验登录文件时仍使用供应商默认代理。只将 Grace API Key 交给有权修改账号代理的可信程序。
+[agy-cli 账号接口](docs/api/agy/accounts.md)支持选择已有代理或随请求提交代理信息。插件在确认账号后才新增或更名代理。按 `id_token_email` [匹配本机已有账号](docs/api/agy/accounts.md#去重与重复导入)时，会直接应用代理选择，跳过新令牌的验证和替换。转交登录文件时，Grace 将本次指定的代理或直连选择一并传给宿主用于首次校验。升级后请按[导入结果说明](docs/api/agy/accounts.md#判断导入结果)处理 `verification_proxy` 的新值 `requested`。只将 Grace API Key 交给有权修改账号代理的可信程序。
 
 ## 使用
 

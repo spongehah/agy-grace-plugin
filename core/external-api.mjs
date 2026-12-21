@@ -20,9 +20,18 @@ const json = (value, status = 200) => Response.json(value, { status, headers: {
   "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
 } })
 
-export function createExternalAPI(enrollment, { directory = join(homedir(), ".config/agy-grace-plugin"), port = defaultPort, webFactory = createWebClient, sessionKey, isCurrent = () => false } = {}) {
+// Read once per instance, using the same defaults and validation as agy-cli.
+function concurrency(value, fallback) {
+  const n = Number(value)
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback
+}
+
+export function createExternalAPI(enrollment, { directory = join(homedir(), ".config/agy-grace-plugin"), port = defaultPort, webFactory = createWebClient, sessionKey, isCurrent = () => false, env = process.env } = {}) {
   let runtime
-  const queue = createImportQueue(directory, () => runtime?.ops.authorizationUntil())
+  const imports = concurrency(env.AGY_CLI_IMPORT_CONCURRENCY, 4)
+  const logins = concurrency(env.AGY_CLI_OAUTH_CONCURRENCY, 8)
+  const queue = createImportQueue(directory, imports)
+  let configuring = false, oauthRequests = 0
   let listenError, retry
   const listener = createListener(handle, isCurrent)
   const endpoint = "http://127.0.0.1:" + port + root
@@ -57,6 +66,17 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
     })
   }
 
+  // A configuration change can revoke idle sessions, but must not replace
+  // the Web client during a start, callback, cancellation or status check.
+  async function updateConfig(task) {
+    if (oauthRequests) throw problem("正在处理授权请求，请稍后再更新对外 API 配置", 409)
+    return queue.exclusive(async () => {
+      configuring = true
+      try { return await task() }
+      finally { configuring = false }
+    })
+  }
+
   // Configuration is accessible only over the paired plugin UI, not by API key.
   async function configure(body) {
     if (body === undefined) {
@@ -65,7 +85,7 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
         ...listenOptions(stored, port), listen_error: listenError, ...await queue.settings() }
     }
     if (body.section === "queue") return queue.settings(body)
-    return queue.exclusive(async () => {
+    return updateConfig(async () => {
       if (body.enabled === false) {
         await listener.replace(null, () => writePrivate(directory, filename, null))
         clearTimeout(retry)
@@ -98,7 +118,7 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
       clearTimeout(retry)
       listenError = undefined
       await runtime?.ops.discard()
-      runtime = { fingerprint: hash(encoded), ops: createAccountAPI(enrollment, web, web_key) }
+      runtime = { fingerprint: hash(encoded), ops: createAccountAPI(enrollment, web, web_key, logins) }
       return { enabled: true, web_url, endpoint }
     })
   }
@@ -112,15 +132,19 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
       }
       const match = /^Bearer ([a-zA-Z0-9_-]{32,128})$/i.exec(req.headers.get("authorization") || "")
       if (!match) throw unauthorized()
+      const previous = runtime
       const config = await read()
       if (!config || !timingSafeEqual(Buffer.from(config.hash), Buffer.from(hash(match[1])))) throw unauthorized()
       if (remote && !await listener.accepts(remote, config)) throw problem("远程监听已失效", 403)
       const pathname = new URL(req.url).pathname
       if (!pathname.startsWith(root + "/agy/")) throw problem("接口不存在", 404)
       const path = pathname.slice((root + "/agy").length)
+      if (configuring) throw problem("正在更新对外 API 配置，请稍后重试", 409)
       const fingerprint = hash(JSON.stringify(config))
       if (runtime?.fingerprint !== fingerprint) {
-        runtime = { fingerprint, ops: createAccountAPI(enrollment, webFactory(config), config.web_key) }
+        // A late read must not restore a client that was just revoked.
+        if (runtime !== previous) throw unauthorized()
+        runtime = { fingerprint, ops: createAccountAPI(enrollment, webFactory(config), config.web_key, logins) }
       }
       const { ops } = runtime
       if (req.method === "GET" && (path === "/accounts" || path === "/proxies")) return json(await ops.handle(req, path))
@@ -139,12 +163,14 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
         // All-local requests need no Web slot. A mixed batch does not write
         // anything until admitted, then checks again against fresh logins.
         const local = plan.records.some(record => record.key) ? await execute(true) : null
-        const { provider, ...result } = local ?? await queue.submit(signal, () => execute(false), () => server?.timeout(req, 0))
+        const { provider, ...result } = local ?? await queue.submit(plan.keys, signal, () => execute(false), () => server?.timeout(req, 0))
         // Release the import slot before the read-only gateway lookup.
         result.results = await enrollment.withPins(provider, result.results)
         return json(result)
       }
-      return json(await queue.exclusive(() => ops.handle(req, path)))
+      oauthRequests++
+      try { return json(await ops.handle(req, path)) }
+      finally { oauthRequests-- }
     } catch (error) {
       if (error?.code === "import_queue_timeout") {
         const { code, queue_timeout_seconds } = error
@@ -168,5 +194,5 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
       throw problem("请使用独立的 Admin 密钥")
     }
   }
-  return { configure, handle, checkAdmin, restore, inUse: () => queue.inUse() || !!runtime?.ops.active() }
+  return { configure, handle, checkAdmin, restore, inUse: () => queue.inUse() || oauthRequests > 0 || !!runtime?.ops.active() }
 }

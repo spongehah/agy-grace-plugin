@@ -14,6 +14,14 @@ export function normalizeWebURL(value) {
 const denied = () => problem("Magpie Web 密钥无效或访问被拒绝，请检查配置", 403)
 const unexpected = () => problem("Magpie Web 返回异常，请核对地址和版本", 502)
 
+// Compare installed releases, never the marketplace's latest version.
+function supported(version, patch) {
+  const parts = typeof version === "string" && /^v?(\d+)\.(\d+)\.(\d+)(?:\+[\w.-]+)?$/.exec(version)
+  if (!parts) return false
+  const [, major, minor, release] = parts.map(Number)
+  return major > 0 || minor > 1 || (minor === 1 && release >= patch)
+}
+
 function flow(id) {
   if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw problem("登录会话无效")
   return "/api/signin/" + id
@@ -21,7 +29,7 @@ function flow(id) {
 
 export function createWebClient({ web_url, web_key, request = fetch }) {
   const base = normalizeWebURL(web_url)
-  let session
+  let session, verified, firstStart
 
   async function send(path, headers, body, timeout) {
     try {
@@ -67,10 +75,11 @@ export function createWebClient({ web_url, web_key, request = fetch }) {
       }
       // Only sign-in routes return user-facing JSON errors. Never reflect
       // Web login responses, authentication challenges or proxy error pages.
-      if (path !== "/api/providers" && res.status >= 400 && ![401, 403].includes(res.status) &&
+      if ((path.startsWith("/api/signin/") || path === "/api/plugin-signin") &&
+          res.status >= 400 && ![401, 403].includes(res.status) &&
           res.headers.get("content-type")?.split(";")[0].trim() === "application/json") {
         const payload = await res.json().catch(() => null)
-        const reason = diagnostic(payload, [web_key, data?.url])
+        const reason = diagnostic(payload, [web_key, data?.url, data?.proxy])
         if (reason) throw problem(reason, [400, 404].includes(res.status) ? res.status : 502)
       }
       await res.body?.cancel().catch(() => {})
@@ -78,6 +87,7 @@ export function createWebClient({ web_url, web_key, request = fetch }) {
       // Only the Web guard's 401 precedes dispatch. Never replay a write on
       // timeout, redirect, malformed response or uncertain server failure.
       if (res.status === 401) {
+        verified = undefined
         if (session === active) session = undefined
         if (!attempt) continue
         throw denied()
@@ -89,9 +99,30 @@ export function createWebClient({ web_url, web_key, request = fetch }) {
     }
   }
 
+  async function checkVersions() {
+    const [settings, providers, installed] = await Promise.all([
+      api("/api/settings"), api("/api/providers"), api("/api/plugins"),
+    ])
+    if (!supported(settings?.version, 7015)) throw problem("录入需要 Magpie 0.1.7015 或更高版本，请检查宿主版本", 409)
+    const spec = Array.isArray(providers?.plugins) && providers.plugins.find(p => p?.pid === "agy-cli")?.spec
+    const entry = spec && Array.isArray(installed?.plugins) && installed.plugins.find(p => p?.spec === spec && !p.off)
+    if (!supported(entry?.version, 275)) throw problem("录入需要启用 agy-cli 0.1.275 或更高版本，请检查已安装版本", 409)
+  }
+
   return {
+    // Share one check per Web client, including simultaneous first starts.
+    // Only cache success, never the settings, account or plugin payloads.
+    async verifyEnrollment() {
+      const check = verified ??= checkVersions()
+      try { await check }
+      catch (error) {
+        if (verified === check) verified = undefined
+        throw error
+      }
+    },
     async verify() {
       session = undefined
+      verified = undefined
       const state = await api("/api/providers")
       if (!Array.isArray(state?.providers)) throw unexpected()
     },
@@ -103,14 +134,25 @@ export function createWebClient({ web_url, web_key, request = fetch }) {
     async start(proxy) {
       const data = { provider: "agy-cli", method: 1, inputs: {} }
       if (proxy != null) data.proxy = proxy
-      return api("/api/plugin-signin", data, 100000)
+      // A missing CLI puts the host's first flow in exclusive installation.
+      // Let simultaneous cold starts learn that before issuing another POST.
+      if (firstStart && await firstStart === "installing") throw problem("agy-cli 仍在安装，请稍后再发起登录", 409)
+      const result = api("/api/plugin-signin", data, 100000)
+      if (!firstStart) {
+        firstStart = result.then(state => state?.state, () => "failed")
+        firstStart.then(state => {
+          if (state !== "waiting") firstStart = undefined
+        })
+      }
+      return result
     },
     async status(id) { return api(flow(id)) },
     async callback(id, value) { await api(flow(id) + "/callback", { url: value }, 130000, true) },
     async cancel(id) { await api(flow(id) + "/cancel", {}, 15000, true) },
-    async importFiles(providerId, files) {
+    async importFiles(providerId, files, proxy) {
       if (!["agy-cli", "agy-cli-plugin"].includes(providerId)) throw problem("不支持该供应商")
-      const data = await api("/api/signin/import", { agent: providerId, files }, 190000)
+      if (!proxy) throw problem("请指定校验代理或直连")
+      const data = await api("/api/signin/import", { agent: providerId, files, proxy }, 190000)
       if (!Array.isArray(data?.results)) throw unexpected()
       return data.results
     },

@@ -88,7 +88,7 @@ test("settings sections save independently and credentials survive a service por
 test("queue settings persist independently across restarts without changing API credentials", fixture(async ({ service, verified }) => {
   const send = service(3487)
   const defaults = await send("/api/settings")
-  assert.equal(defaults.queue_limit, 10)
+  assert.equal(defaults.queue_limit, 40)
   assert.equal(defaults.queue_timeout_seconds, 300)
   const body = { section: "queue", queue_limit: 3, queue_timeout_seconds: 90 }
   await send("/api/settings", body, 403, { authorization: "Bearer " + external.api_key })

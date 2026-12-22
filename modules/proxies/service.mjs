@@ -424,7 +424,13 @@ export function planOne(settings, providers, proxy) {
   const plan = importPlan(settings, payload)
   const row = plan.rows[0]
   if (row.action === 'error' || row.action === 'skip') throw problem(row.reason)
-  return { action: row.action, id: plan.matches.get(0) ?? null, url: row.url }
+  const id = plan.matches.get(0) ?? null
+  // Even a matching connection cannot claim a name shared with another saved ID.
+  const name = row.name.toLowerCase()
+  if (id && settings.proxies.some(p => p.id !== id && p.name.trim().toLowerCase() === name)) {
+    throw problem('代理名已被占用，请修改名称后重试')
+  }
+  return { action: row.action, id, url: row.url }
 }
 
 export function importOne(settings, providers, proxy) {
@@ -433,7 +439,7 @@ export function importOne(settings, providers, proxy) {
   const { count } = applyPlan(settings, payload, [0], plan)
   const id = plan.matches.get(0)
   const saved = settings.proxies.find(p => p.id === id)
-  return { count, id, fingerprint: testKey(saved, new Map()) }
+  return { count, id, name: saved.name, fingerprint: testKey(saved, new Map()) }
 }
 
 function applyPlan(settings, payload, indices, { rows, matches }) {

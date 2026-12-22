@@ -108,6 +108,7 @@ for (const first of [true, false]) {
     const before = await snapshot()
     const start = await post("oauth/start", { proxy: choice })
     assert.equal(start.proxy_id, null)
+    assert.equal(start.proxy_name, null)
     assert.equal(calls.length, 1)
     const raw = saved.url.replace("://", "://" + encodeURIComponent(choice.username) + ":" + encodeURIComponent(choice.password) + "@")
     assert.ok(calls[0].choice === raw, "authorization needs the encoded inline proxy")
@@ -129,6 +130,7 @@ for (const first of [true, false]) {
     const done = await post("oauth/" + start.session_id + "/callback", { code: "private-code" })
     const id = done.proxy_id
     assert.match(id, /^px[0-9a-f]{10}$/)
+    assert.equal(done.proxy_name, choice.name)
     assert.equal(done.proxy_bound, true)
     assert.equal(done.pin, null)
     assert.equal(done.plan, "")
@@ -153,10 +155,12 @@ linux("OAuth uses the matching proxy ID immediately but defers renaming until su
   const before = await snapshot()
   const start = await post("oauth/start", { proxy: { ...proxy, name: "Japan" } })
   assert.equal(start.proxy_id, saved.id)
+  assert.equal(start.proxy_name, saved.name)
   assert.ok(calls[0].choice === "@jp")
   assert.deepEqual(await snapshot(), before)
   const done = await post("oauth/" + start.session_id + "/callback", { code: "private-code" })
   assert.equal(done.proxy_id, saved.id)
+  assert.equal(done.proxy_name, "Japan")
   assert.equal(done.proxy_bound, true)
   assert.deepEqual((await load("settings")).proxies, [{ ...saved, name: "Japan" }])
   assert.deepEqual((await load("providers")).providers[0].accountProxies,
@@ -214,6 +218,8 @@ for (const [action, choice] of [
       const result = await post("accounts/import", { proxy: choice, files: [file] }, status)
       if (status === 200) {
         assert.equal(result.proxy_id, action === "add" ? null : saved.id)
+        assert.equal(result.proxy_name, action === "add" ? null : saved.name)
+        assert.equal(result.results[0].proxy_name, null)
         assert.equal(result.results[0].status, "failed")
         assert.equal(result.results[0].proxy_bound, false)
       }
@@ -235,7 +241,9 @@ linux("a partial import verifies through the new proxy and saves it only after W
   }
   const choice = { ...proxy, name: "Osaka", host: "osaka.example", username: "private-user@org", password: "private-pass:/?#" }
   const other = { token: { refresh_token: "private-other" }, id_token_email: "other@example.com" }
-  const { results, proxy_id, verification_proxy } = await post("accounts/import", { proxy: choice, files: [file, other] })
+  const { results, proxy_id, proxy_name, verification_proxy } = await post("accounts/import", { proxy: choice, files: [file, other] })
+  assert.equal(proxy_name, choice.name)
+  assert.deepEqual(results.map(row => row.proxy_name), [choice.name, null])
   assert.equal(verification_proxy, "requested")
   assert.equal(calls.length, 1)
   assert.ok(calls[0][2] === "socks5h://private-user%40org:private-pass%3A%2F%3F%23@osaka.example:1080", "expected the encoded proxy URL")
@@ -309,6 +317,8 @@ linux("file import reuses and renames the same connection without replacing exis
   for (const [name, status, verification] of [["Tokyo", "added", "requested"], ["Japan", "exists", "skipped"]]) {
     const result = await post("accounts/import", { proxy: { ...proxy, name }, files: [file] })
     assert.equal(result.proxy_id, "jp")
+    assert.equal(result.proxy_name, name)
+    assert.equal(result.results[0].proxy_name, name)
     assert.equal(result.verification_proxy, verification)
     assert.equal(result.results[0].status, status)
     assert.equal(result.results[0].proxy_bound, true)
@@ -399,7 +409,7 @@ linux("OAuth caches the completed login's plan, gateway pin and assigned proxy",
   const finish = () => post("oauth/" + session_id + "/callback", { code: "private-code" })
   const done = await finish()
   assert.deepEqual(done, { session_id, status: "done", user: login.user, account_id: login.id,
-    plan: "Pro", pin: firstPin.pin, proxy_id: saved.id, proxy_bound: true })
+    plan: "Pro", pin: firstPin.pin, proxy_id: saved.id, proxy_name: saved.name, proxy_bound: true })
   await publish()
   assert.deepEqual(await finish(), done)
   assert.deepEqual(lookups, [["agy-cli", false]])
@@ -412,7 +422,7 @@ linux("OAuth reports the effective proxy when the requested binding fails", asyn
   const { error, ...done } = await post("oauth/" + session_id + "/callback", { code: "private-code" })
   assert.ok(error)
   assert.deepEqual(done, { session_id, status: "done", user: login.user, account_id: login.id,
-    plan: "", pin: firstPin.pin, proxy_id: "direct", proxy_bound: false })
+    plan: "", pin: firstPin.pin, proxy_id: "direct", proxy_name: null, proxy_bound: false })
   assert.equal(done.proxy_id, (await getAccounts())[0].proxy_id)
 })
 
@@ -478,6 +488,8 @@ linux("exact account queries retain the full row, including an encoded plus addr
   assert.equal(data.length, 2)
   const row = data.find(item => item.id === target.id)
   assert.equal(row.name, "work@example.com")
+  assert.equal(row.proxy_id, saved.id)
+  assert.equal(row.proxy_name, saved.name)
   assert.equal(row.on, false)
   assert.equal(row.pin, pin.pin)
   assert.equal(row.quota_windows[0].remaining, 75)
@@ -585,7 +597,7 @@ linux("GET accounts exposes measured pool windows and active live cooldowns with
   assert.deepEqual(other.cooldowns, [])
   const { results } = await post("accounts/import", { proxy_id: "jp", files: [file] })
   assert.deepEqual(results, [{ status: "exists", account_id: login.id, user: login.user,
-    plan: "", pin: firstPin.pin, proxy_id: "jp", proxy_bound: true }])
+    plan: "", pin: firstPin.pin, proxy_id: "jp", proxy_name: saved.name, proxy_bound: true }])
   assert.deepEqual(lookups, ["agy-cli"])
 })
 
@@ -650,7 +662,7 @@ linux("ambiguous, mismatched and unavailable pins leave account listing and loca
     const result = await post("accounts/import", { proxy_id: "jp", files: [file] })
     assert.equal(result.verification_proxy, "skipped")
     assert.deepEqual(result.results, [
-      { status: "exists", user: login.user, account_id: login.id, proxy_id: "jp", proxy_bound: true, plan: "", pin: null },
+      { status: "exists", user: login.user, account_id: login.id, proxy_id: "jp", proxy_name: saved.name, proxy_bound: true, plan: "", pin: null },
     ])
   }
   assert.deepEqual(calls, [])
@@ -693,7 +705,7 @@ linux("a local match returns the same account identity fields as an upstream imp
   const send = async () => (await post("accounts/import", { proxy_id: "jp", files: [file] })).results[0]
   const added = await send()
   assert.deepEqual(added, { status: "added", user: login.user, account_id: login.id,
-    proxy_id: "jp", proxy_bound: true, plan: "Pro", pin: firstPin.pin })
+    proxy_id: "jp", proxy_name: saved.name, proxy_bound: true, plan: "Pro", pin: firstPin.pin })
   assert.deepEqual(await send(), { ...added, status: "exists" })
   assert.equal(imports, 1)
   assert.deepEqual(lookups, [["agy-cli", false], ["agy-cli", false]])
@@ -708,7 +720,7 @@ linux("a confirmed existing login keeps its identity when its proxy binding fail
   const { error, ...row } = results[0]
   assert.ok(error)
   assert.deepEqual(row, { status: "exists", user: login.user, account_id: login.id,
-    proxy_id: "direct", proxy_bound: false, plan: "Pro", pin: null })
+    proxy_id: "direct", proxy_name: null, proxy_bound: false, plan: "Pro", pin: null })
   assert.deepEqual(await load("providers"), before)
   assert.deepEqual(calls, [])
 })
@@ -735,7 +747,7 @@ linux("a new OAuth login replaced during binding cannot supply another account's
   }
   const { error, ...done } = await post("oauth/" + session_id + "/callback", { code: "private-code" })
   assert.ok(error)
-  assert.deepEqual(done, { session_id, status: "done", plan: "", pin: null, proxy_id: null, proxy_bound: false })
+  assert.deepEqual(done, { session_id, status: "done", plan: "", pin: null, proxy_id: null, proxy_name: null, proxy_bound: false })
   assert.deepEqual(lookups, [])
 })
 
@@ -753,6 +765,7 @@ linux("a replacement login is not reported as the original after a binding confl
   assert.equal(results[0].user, undefined)
   assert.equal(results[0].plan, "")
   assert.equal(results[0].proxy_id, null)
+  assert.equal(results[0].proxy_name, null)
   assert.equal(results[0].pin, null)
   assert.deepEqual(calls, [])
 })
@@ -786,6 +799,24 @@ async function duringImport({ web, post, calls }, inspect) {
     await pending
   }
 }
+
+linux("a token-only import checks the proxy name before queue admission without staging a change", async t => {
+  const context = await fixture(t, [saved])
+  const { post, api, snapshot, calls, web } = context
+  await api.configure({ section: "queue", queue_limit: 0 })
+  // Matching the active token forces even an otherwise idle worker to wait.
+  const files = [{ token: otherFile.token }]
+  await duringImport(context, async () => {
+    const before = await snapshot()
+    web.verifyEnrollment = async () => assert.fail("queued or conflicting import reached Web")
+    const conflict = await post("accounts/import", { proxy: { ...proxy, name: " TOKYO ", host: "other.example" }, files }, 400)
+    assert.match(conflict.error, /代理名/)
+    const full = await post("accounts/import", { proxy, files }, 409)
+    assert.equal(full.code, "import_queue_full")
+    assert.equal(calls.length, 1)
+    assert.deepEqual(await snapshot(), before)
+  })
+})
 
 linux("file verification runs during OAuth and only a full file queue rejects a mixed request", async t => {
   const context = await fixture(t, [saved])
@@ -848,6 +879,7 @@ linux("mixed nested files send only unknown and unnamed logins and merge results
   ])
   assert.deepEqual(result.results.map(row => row.pin), [otherPin.pin, firstPin.pin, null])
   assert.deepEqual(result.results.map(row => row.proxy_id), ["direct", "direct", null])
+  assert.deepEqual(result.results.map(row => row.proxy_name), [null, null, null])
   assert.deepEqual(result.results.map(row => row.plan), ["", "", ""])
   assert.deepEqual(lookups, [["agy-cli", false]])
   assert.deepEqual((await load("providers")).providers[0].accountProxies,
@@ -913,6 +945,16 @@ linux("exclusive proxy selectors and invalid or conflicting connections fail bef
     await post(path, { ...base, proxy: { ...proxy, host: "private-login@proxy.example" } }, 400)
     await post(path, { ...base, proxy: { ...proxy, name: " TOKYO ", password: "private-other" } }, 400)
   }
+  assert.deepEqual(calls, [])
+  assert.deepEqual(await snapshot(), before)
+})
+
+linux("a matching connection cannot reuse a name another saved ID also owns", async t => {
+  const other = { id: "other", name: " TOKYO ", url: "http://other.example:3128" }
+  const { post, snapshot, calls } = await fixture(t, [saved, other])
+  const before = await snapshot()
+  assert.match((await post("oauth/start", { proxy }, 400)).error, /代理名/)
+  assert.match((await post("accounts/import", { proxy, files: [file] }, 400)).error, /代理名/)
   assert.deepEqual(calls, [])
   assert.deepEqual(await snapshot(), before)
 })
@@ -988,21 +1030,24 @@ linux("a concurrent login can change both files without replaying Web or losing 
 })
 
 linux("a different proxy selected for the target account during binding always wins", async t => {
-  const { post, load, store, save, calls } = await fixture(t, [saved])
+  const other = { id: "osaka", name: "Osaka", url: "http://other.example:3128" }
+  const { post, load, store, save, calls } = await fixture(t, [saved, other])
   const update = store.update.bind(store)
   let attempts = 0
   store.update = async (...args) => {
     attempts++
     const data = await load("providers")
-    data.providers[0].accountProxies["new@example.com"] = "direct"
+    data.providers[0].accountProxies["new@example.com"] = "@osaka"
     await save("providers", data)
     return update(...args)
   }
   const result = await post("accounts/import", { proxy_id: "jp", files: [file] })
   assert.equal(result.results[0].proxy_bound, false)
   assert.equal(result.proxy_id, "jp")
-  assert.equal(result.results[0].proxy_id, "direct")
+  assert.equal(result.proxy_name, saved.name)
+  assert.equal(result.results[0].proxy_id, other.id)
+  assert.equal(result.results[0].proxy_name, other.name)
   assert.equal(calls.length, 1)
   assert.equal(attempts, 1)
-  assert.equal((await load("providers")).providers[0].accountProxies["new@example.com"], "direct")
+  assert.equal((await load("providers")).providers[0].accountProxies["new@example.com"], "@osaka")
 })

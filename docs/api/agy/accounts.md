@@ -95,6 +95,7 @@ GET /v1/agy/accounts?pin=agy-cli%2F0123456789abcdef
       "plan": "Google AI Pro",
       "on": true,
       "proxy_id": "px123",
+      "proxy_name": "东京",
       "pin": "agy-cli/0123456789abcdef",
       "quota_updated_at": "2026-12-18T09:55:00.000Z",
       "quota_windows": [
@@ -142,6 +143,8 @@ GET /v1/agy/accounts?pin=agy-cli%2F0123456789abcdef
 `user` 是原登录名，`name` 是可修改的显示名称，`on` 表示账号开关。`plan` 未知时可为空字符串。查询结果来自当前实例的本地登录记录，不验证令牌是否有效。
 
 `proxy_id` 按账号、供应商、全局的优先级取值。命名代理返回 ID，显式直连返回 `direct`，环境代理、系统默认或未命名的地址可能返回 `null`。查询结果无法区分同一代理是账号单独绑定还是继承而来。模型级代理仍可覆盖账号默认选择。
+
+`proxy_name` 是上述 ID 对应的已保存代理名称，与 `GET /proxies` 的 `name` 一致。直连、未命名或对应代理已删除时为 `null`。账号自身的显示名称仍在 `name` 中。
 
 ### 官方额度与网关冷却
 
@@ -249,9 +252,10 @@ OAuth 的 `status=done` 响应和文件导入的每条 `results[]` 使用相同�
 | `plan` | 本地登录记录中的套餐，与账号查询一致。未知时为 `""`。 |
 | [`pin`](#指定网关请求使用的账号) | 网关账号标识，无法获取时为 `null`。 |
 | `proxy_id` | 核对账号时实际生效的默认代理，按账号、供应商、全局顺序读取。返回命名代理 ID、`direct` 或 `null`，不返回代理地址。 |
+| `proxy_name` | 与该账号的 `proxy_id` 对应的已保存名称。直连或无法匹配命名代理时为 `null`。 |
 | `proxy_bound` | 是否已确认本次指定的账号级绑定。为 `false` 时仍可能返回原有或继承的代理，即使 ID 与请求相同，也不能据此判定绑定成功。 |
 
-无法确认身份或导入失败时，`plan` 为 `""`，`pin` 和 `proxy_id` 为 `null`，`proxy_bound` 为 `false`。
+无法确认身份或导入失败时，`plan` 为 `""`，`pin`、`proxy_id` 和 `proxy_name` 为 `null`，`proxy_bound` 为 `false`。
 
 如需对照原始数据，可用有权查询账号的网关密钥访问 Magpie 网关的 `GET /v1/magpie/accounts?provider=agy-cli`。若实际供应商 ID 为 `agy-cli-plugin`，请相应替换查询参数。
 
@@ -277,11 +281,13 @@ OAuth 的 `status=done` 响应和文件导入的每条 `results[]` 使用相同�
 
 必填项为名称、协议、主机和端口。协议支持 `http`、`https`、`socks5` 和 `socks5h`。`protocol` 兼容别名 `protocal`，两者同时传入时值必须一致。主机填域名或 IP，端口填 1 到 65535 之间的整数。无需认证时可省略用户名和密码。
 
-插件先按 sub2api 导入规则检查代理。协议、主机、端口和凭据均相同则复用原 ID，名称不同会更名，所有引用该 ID 的配置都会看到新名称。协议或凭据不同会另建代理。名称已被其他连接占用或存在多个相同连接时，请先在「代理管理」中处理冲突。
+传入 `proxy` 对象时，Grace 在发起 OAuth 或文件导入排队前检查已保存的代理名。仅提交刷新令牌、未提供邮箱时也会检查。名称比较忽略首尾空白和大小写。**名称被其他连接占用时直接返回 HTTP 400**，不会提交登录或导入，也不会新增或更名代理。
+
+协议、主机、端口和凭据均相同且名称相同的代理可直接复用。若为同一连接指定未被占用的新名称，Grace 会保留原 ID，成功更名后所有引用该 ID 的配置都会看到新名称。不同连接需使用不同名称。若已保存的多个 ID 共用该名称，或存在多个相同连接，请先在「代理管理」中处理冲突。
 
 **确认有账号录入成功且能匹配到该账号后，才会新增或更名代理。** 文件全部导入失败、OAuth 失败或取消时不会改动代理列表。部分文件成功时，仅为成功的账号绑定同一个代理。已有账号再次导入成功，也会应用本次代理选择，包括显式直连。
 
-传入全新代理时，OAuth 等待授权期间和全部导入失败时的 `proxy_id` 为 `null`。请从成功绑定的响应获取新 ID。已有代理仍返回原 ID，直连返回 `direct`。判断绑定是否成功请检查 `proxy_bound`。
+传入全新代理时，OAuth 等待授权期间和全部导入失败时的 `proxy_id`、`proxy_name` 均为 `null`。已有代理在更名提交前返回原 ID 和原名称。直连返回 `"proxy_id": "direct"` 和 `"proxy_name": null`。判断绑定是否成功请检查 `proxy_bound`。
 
 ## OAuth 新增账号
 
@@ -300,6 +306,7 @@ OAuth 的 `status=done` 响应和文件导入的每条 `results[]` 使用相同�
   "session_id": "d608d77b-60c5-4b97-804b-43e31ed5c204",
   "status": "waiting",
   "proxy_id": "px123",
+  "proxy_name": "东京",
   "auth_url": "https://accounts.google.com/..."
 }
 ```
@@ -325,7 +332,7 @@ OAuth 的 `status=done` 响应和文件导入的每条 `results[]` 使用相同�
 检查回调响应，或调用 `GET /oauth/{session_id}`。只有 `status=done` 且 `proxy_bound=true` 时，才能确认登录和代理绑定均已完成。回调超时或仍返回 `waiting` 时，先查询该会话，不要反复提交授权码。若会话已失效，先核对账号列表。
 
 ```json
-{"session_id":"d608d77b-60c5-4b97-804b-43e31ed5c204","status":"done","user":"user@example.com","account_id":"abc123","plan":"Google AI Pro","pin":"agy-cli/0123456789abcdef","proxy_id":"px123","proxy_bound":true}
+{"session_id":"d608d77b-60c5-4b97-804b-43e31ed5c204","status":"done","user":"user@example.com","account_id":"abc123","plan":"Google AI Pro","pin":"agy-cli/0123456789abcdef","proxy_id":"px123","proxy_name":"东京","proxy_bound":true}
 ```
 
 会话完成后，回调和轮询都返回完成时保存的[账号信息](#录入返回的账号信息)。若套餐或网关标识稍后才可用，请用 `GET /accounts?account_id=...` 查询最新值。
@@ -442,9 +449,10 @@ HTTP 200 可能表示全部成功、部分成功或全部失败。本机匹配�
 ```json
 {
   "proxy_id": "px123",
+  "proxy_name": "东京",
   "verification_proxy": "skipped",
   "results": [
-    {"status":"exists","user":"user@example.com","account_id":"abc123","plan":"Google AI Pro","pin":"agy-cli/0123456789abcdef","proxy_id":"px123","proxy_bound":true}
+    {"status":"exists","user":"user@example.com","account_id":"abc123","plan":"Google AI Pro","pin":"agy-cli/0123456789abcdef","proxy_id":"px123","proxy_name":"东京","proxy_bound":true}
   ]
 }
 ```
@@ -454,6 +462,7 @@ HTTP 200 可能表示全部成功、部分成功或全部失败。本机匹配�
 ```json
 {
   "proxy_id": "px123",
+  "proxy_name": "东京",
   "verification_proxy": "requested",
   "results": [
     {
@@ -463,16 +472,17 @@ HTTP 200 可能表示全部成功、部分成功或全部失败。本机匹配�
       "plan": "Google AI Pro",
       "pin": "agy-cli/0123456789abcdef",
       "proxy_id": "direct",
+      "proxy_name": null,
       "proxy_bound": false,
       "error": "账号已存在，未能确认代理绑定，请核对"
     },
-    {"status":"added","user":"new@example.com","account_id":"abc789","plan":"","pin":null,"proxy_id":"px123","proxy_bound":true},
-    {"status":"failed","plan":"","pin":null,"proxy_id":null,"proxy_bound":false,"error":"invalid_grant: Token has been expired or revoked."}
+    {"status":"added","user":"new@example.com","account_id":"abc789","plan":"","pin":null,"proxy_id":"px123","proxy_name":"东京","proxy_bound":true},
+    {"status":"failed","plan":"","pin":null,"proxy_id":null,"proxy_name":null,"proxy_bound":false,"error":"invalid_grant: Token has been expired or revoked."}
   ]
 }
 ```
 
-顶层 `proxy_id` 表示整批选择或保存的代理。请用 `results[].proxy_id` 读取每个账号的实际代理，用 `results[].proxy_bound` 判断绑定是否成功。上例中第一项仍为直连，第二项已绑定 `px123`，即使暂时没有 `pin`。
+顶层 `proxy_id` 和 `proxy_name` 表示整批选择或保存的代理。请用 `results[].proxy_id` 和 `results[].proxy_name` 读取每个账号的实际代理，用 `results[].proxy_bound` 判断绑定是否成功。上例中第一项仍为直连，第二项已绑定 `px123`，即使暂时没有 `pin`。
 
 **兼容性变更** `verification_proxy` 的 `requested` 取代了 `provider_default`，表示 Grace 已将指定代理或直连选择随本批文件传给宿主。宿主可能复用已有登录，该字段不保证每条记录都发起了网络请求。全部在本机匹配时仍返回 `skipped`。
 

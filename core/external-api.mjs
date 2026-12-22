@@ -159,9 +159,10 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
           if (signal.aborted || server?.requestIP(req) === null) throw disconnected()
           return ops.importAccounts(plan, signal, localOnly)
         }
-        // All-local requests need no Web slot. A mixed batch does not write
-        // anything until admitted, then checks again against fresh logins.
-        const local = plan.records.some(record => record.key) ? await execute(true) : null
+        // Check inline proxy names before queuing even a token without an email.
+        // Only all-local matches may bind here. Queued work rechecks on dispatch.
+        const precheck = typeof plan.proxy === "object" || plan.records.some(record => record.key)
+        const local = precheck ? await execute(true) : null
         const { provider, ...result } = local ?? await queue.submit(plan.keys, signal, () => execute(false), () => server?.timeout(req, 0))
         // Release the import slot before the read-only gateway lookup.
         result.results = await enrollment.withPins(provider, result.results)

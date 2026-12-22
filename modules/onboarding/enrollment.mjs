@@ -10,7 +10,7 @@ function proxyFor(snap, id) {
   if (id === "direct") return { choice: "direct", fingerprint: "direct" }
   const proxy = listProxies(snap.settings, snap.providers).find(p => p.id === id)
   if (!proxy) throw problem("请指定有效的 proxy_id", 400)
-  return { choice: "@" + id, fingerprint: proxy.testKey }
+  return { choice: "@" + id, fingerprint: proxy.testKey, proxyName: proxy.name }
 }
 
 // Mask the requested route, the provider default and group members.
@@ -42,10 +42,15 @@ function pageOf(rows, page, pageSize) {
 }
 
 // Use the same snapshot for the login and its effective route. Never expose a proxy URL.
-function identity({ provider, settings }, { id, user, key, plan }) {
+function identity(snap, { id, user, key, plan }) {
+  const { provider, settings } = snap
   const choice = provider.accountProxies?.[key] || provider.proxy || settings.proxy || ""
-  return { id, user, plan: typeof plan === "string" ? plan : "",
-    proxy_id: typeof choice === "string" && choice.startsWith("@") ? choice.slice(1) : choice === "direct" ? "direct" : null }
+  const named = typeof choice === "string" && choice.startsWith("@")
+  const proxy_id = named ? choice.slice(1) : choice === "direct" ? "direct" : null
+  // Index once per snapshot, without building proxy details for every account.
+  if (named) snap.proxiesById ??= new Map(savedProxies(settings).map(p => [p.id, p]))
+  const proxy_name = named ? snap.proxiesById.get(proxy_id)?.name ?? null : null
+  return { id, user, plan: typeof plan === "string" ? plan : "", proxy_id, proxy_name }
 }
 
 // Expose only account identifiers and proxy references, never raw login records.
@@ -245,7 +250,8 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
       const saved = await writeChecked(snap, context, current =>
         writeProxies(current, data => importOne(data, current.providers, context.pending)))
       createdOrRenamed = saved.count > 0
-      target = { ...context, pending: null, proxyId: saved.id, choice: "@" + saved.id, fingerprint: saved.fingerprint }
+      target = { ...context, pending: null, proxyId: saved.id, proxyName: saved.name,
+        choice: "@" + saved.id, fingerprint: saved.fingerprint }
     }
     try {
       const binding = context.pending ? await recheck(target) : snap

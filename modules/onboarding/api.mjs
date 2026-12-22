@@ -116,16 +116,16 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
   }
 
   function accountResult(account) {
-    if (!account) return { plan: "", proxy_id: null, proxy_bound: false }
-    const { id, user, plan, proxy_id, proxy_bound } = account
-    return { account_id: id, user, plan, proxy_id, proxy_bound }
+    if (!account) return { plan: "", proxy_id: null, proxy_name: null, proxy_bound: false }
+    const { id, user, plan, proxy_id, proxy_name, proxy_bound } = account
+    return { account_id: id, user, plan, proxy_id, proxy_name, proxy_bound }
   }
 
   async function report(flow, state, submitted, callbackError) {
     if (!state || state.id !== flow.native || (state.agent && state.agent !== flow.ctx.provider)) {
       throw problem("登录状态与发起的会话不符", 502)
     }
-    const out = { session_id: flow.id, status: state.state, proxy_id: flow.ctx.proxyId }
+    const out = { session_id: flow.id, status: state.state, proxy_id: flow.ctx.proxyId, proxy_name: flow.ctx.proxyName ?? null }
     if (state.state === "waiting" || state.state === "installing") {
       flow.installing = state.state === "installing"
       if (state.url) {
@@ -274,7 +274,8 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
       return { status, ...account,
         error: status === "exists" ? "账号已存在，未能确认代理绑定，请核对" : "已导入，未能确认代理绑定，请核对" }
     })
-    return { provider: ctx.provider, proxy_id: ctx.proxyId, verification_proxy: files.length ? "requested" : "skipped", results }
+    return { provider: ctx.provider, proxy_id: ctx.proxyId, proxy_name: ctx.proxyName ?? null,
+      verification_proxy: files.length ? "requested" : "skipped", results }
   }
 
   async function handle(req, path) {

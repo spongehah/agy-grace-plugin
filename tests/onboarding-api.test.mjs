@@ -57,7 +57,7 @@ const fixture = (run, env = {}) => async () => {
     }
     const enrollment = {
       async withPins(provider, items) { return items.map(item => ({ ...item, pin: null })) },
-      async identities() { return [{ ...account, plan: "Pro", proxy_id: "direct" }] },
+      async identities() { return [{ ...account, plan: "Pro", proxy_id: "direct", proxy_name: null }] },
       async accounts() { calls.reads++; return { data: [account], total: 1, page: 1, pageSize: 100 } },
       async proxies() { calls.reads++; return { data: [proxy], total: 1, page: 1, pageSize: 100 } },
       async prepare(id) {
@@ -67,7 +67,8 @@ const fixture = (run, env = {}) => async () => {
       async check(ctx) { assert.equal(ctx.choice, ctx.proxyId === "direct" ? "direct" : "@" + ctx.proxyId) },
       async bind(ctx, users, oauth) {
         calls.bindings.push([ctx.choice, users, !!oauth])
-        return new Map(users.map(user => [user, { id: user[0], user, plan: "Pro", proxy_id: ctx.proxyId, proxy_bound: true }]))
+        return new Map(users.map(user => [user, { id: user[0], user, plan: "Pro", proxy_id: ctx.proxyId,
+          proxy_name: ctx.proxyId === proxy.id ? proxy.name : null, proxy_bound: true }]))
       },
     }
     function webFactory({ web_url, web_key }) {
@@ -193,7 +194,11 @@ test("external account details and gateway pins are resolved only for selected r
     live: async () => ({ accountRests }),
   }
   const store = { read: async () => ({ value: quotas }) }
-  const snapshot = async () => ({ rows, provider, settings: {} })
+  const proxies = rows.map((_, i) => ({
+    id: "px" + i, name: "Node " + i,
+    get url() { throw new Error("private-url") },
+  }))
+  const snapshot = async () => ({ rows, provider, settings: { proxies } })
   enrollment.accounts = createEnrollment(snapshot, null, null, null, gateway, store).accounts
   for (const [query, indices] of [["page=500&pageSize=2", [998, 999]], ["account_id=a850", [850]],
     ["user=777%40x", [777]], ["pin=agy-cli%2Fg555", [555]]]) {
@@ -201,6 +206,7 @@ test("external account details and gateway pins are resolved only for selected r
     pins.clear()
     const result = await ok("accounts?" + query)
     assert.deepEqual(result.data.map(r => r.pin), indices.map(i => "agy-cli/g" + i))
+    assert.deepEqual(result.data.map(r => r.proxy_name), indices.map(i => "Node " + i))
     assert.deepEqual([...pins], indices)
     assert.deepEqual([...touched], indices)
     assert.deepEqual(lookups.splice(0), [["agy-cli", false]])
@@ -729,9 +735,11 @@ test("file import binds only successful users and hides credentials and opaque e
   assert.equal(results[0].proxy_bound, true)
   assert.equal(results[0].plan, "Pro")
   assert.equal(results[0].proxy_id, choice.proxy_id)
+  assert.equal(results[0].proxy_name, proxy.name)
   assert.equal(results[1].status, "failed")
   assert.equal(results[1].plan, "")
   assert.equal(results[1].proxy_id, null)
+  assert.equal(results[1].proxy_name, null)
   assert.equal(results[1].pin, null)
   assert.notEqual(results[1].proxy_bound, true)
   assert.deepEqual(calls.imports, [["agy-cli", files, "@px1"]])

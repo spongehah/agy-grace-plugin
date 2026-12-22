@@ -154,6 +154,9 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     const snap = await snapshot()
     if (snap.disabled) throw problem("Magpie 已关闭账号发现", 409)
     const plan = typeof proxy === "string" ? null : planOne(snap.settings, snap.providers, proxy)
+    // Carry the candidate on the request's private copy through queue admission.
+    // The guarded write checks it again in case another login took the name.
+    if (plan) proxy.name = plan.name
     const id = plan ? plan.id : proxy
     const selected = id === null ? { choice: loginURL(plan.url, proxy) } : proxyFor(snap, id)
     const pending = plan && plan.action !== "reuse" ? proxy : null

@@ -159,7 +159,7 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
           if (signal.aborted || server?.requestIP(req) === null) throw disconnected()
           return ops.importAccounts(plan, signal, localOnly)
         }
-        // Check inline proxy names before queuing even a token without an email.
+        // Choose an available proxy name before queuing even a token without an email.
         // Only all-local matches may bind here. Queued work rechecks on dispatch.
         const precheck = typeof plan.proxy === "object" || plan.records.some(record => record.key)
         const local = precheck ? await execute(true) : null

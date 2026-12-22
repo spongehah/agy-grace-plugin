@@ -800,7 +800,7 @@ async function duringImport({ web, post, calls }, inspect) {
   }
 }
 
-linux("a token-only import checks the proxy name before queue admission without staging a change", async t => {
+linux("a token-only import with a duplicate proxy name reaches queue admission without staging a change", async t => {
   const context = await fixture(t, [saved])
   const { post, api, snapshot, calls, web } = context
   await api.configure({ section: "queue", queue_limit: 0 })
@@ -808,14 +808,31 @@ linux("a token-only import checks the proxy name before queue admission without 
   const files = [{ token: otherFile.token }]
   await duringImport(context, async () => {
     const before = await snapshot()
-    web.verifyEnrollment = async () => assert.fail("queued or conflicting import reached Web")
-    const conflict = await post("accounts/import", { proxy: { ...proxy, name: " TOKYO ", host: "other.example" }, files }, 400)
-    assert.match(conflict.error, /代理名/)
-    const full = await post("accounts/import", { proxy, files }, 409)
+    web.verifyEnrollment = async () => assert.fail("queued import reached Web")
+    const full = await post("accounts/import", { proxy: { ...proxy, name: " TOKYO ", host: "other.example" }, files }, 409)
     assert.equal(full.code, "import_queue_full")
     assert.equal(calls.length, 1)
     assert.deepEqual(await snapshot(), before)
   })
+})
+
+linux("a queued import keeps its chosen suffix even if the original name becomes free", async t => {
+  const context = await fixture(t, [saved])
+  const { post, api, snapshot, save, web } = context
+  const submit = web.importFiles
+  let pending
+  await duringImport(context, async () => {
+    const before = await snapshot()
+    web.importFiles = submit
+    pending = post("accounts/import", { proxy: { ...proxy, host: "other.example" }, files: [{ token: otherFile.token }] })
+    await waitFor(async () => (await api.configure()).queue_waiting === 1)
+    assert.deepEqual(await snapshot(), before)
+    // A separate edit frees Tokyo after this request has already chosen Tokyo (1).
+    await save("settings", { ...before.settings, proxies: [{ ...saved, name: "Kyoto" }] })
+  })
+  const result = await pending
+  assert.equal(result.proxy_name, "Tokyo (1)")
+  assert.equal(result.results[0].proxy_bound, true)
 })
 
 linux("file verification runs during OAuth and only a full file queue rejects a mixed request", async t => {
@@ -934,7 +951,7 @@ linux("same endpoint with different credentials adds a new proxy and binds only 
     { "other@example.com": "@jp", "new@example.com": "@" + result.proxy_id })
 })
 
-linux("exclusive proxy selectors and invalid or conflicting connections fail before any mutation", async t => {
+linux("exclusive proxy selectors and invalid connections fail before any mutation", async t => {
   const { post, snapshot, calls } = await fixture(t, [saved])
   const before = await snapshot()
   for (const path of ["oauth/start", "accounts/import"]) {
@@ -943,20 +960,48 @@ linux("exclusive proxy selectors and invalid or conflicting connections fail bef
     await post(path, { ...base, proxy: null }, 400)
     await post(path, { ...base, proxy: { ...proxy, protocal: "https" } }, 400)
     await post(path, { ...base, proxy: { ...proxy, host: "private-login@proxy.example" } }, 400)
-    await post(path, { ...base, proxy: { ...proxy, name: " TOKYO ", password: "private-other" } }, 400)
   }
   assert.deepEqual(calls, [])
   assert.deepEqual(await snapshot(), before)
 })
 
-linux("a matching connection cannot reuse a name another saved ID also owns", async t => {
-  const other = { id: "other", name: " TOKYO ", url: "http://other.example:3128" }
-  const { post, snapshot, calls } = await fixture(t, [saved, other])
+linux("token-only imports pick the first free suffix and reuse it for the same connection", async t => {
+  const earlier = [saved, { id: "one", name: " TOKYO (1) ", url: "http://one.example:3128" },
+    { id: "three", name: "Tokyo (3)", url: "http://three.example:3128" }]
+  const { post, snapshot, load, web } = await fixture(t, earlier)
   const before = await snapshot()
-  assert.match((await post("oauth/start", { proxy }, 400)).error, /代理名/)
-  assert.match((await post("accounts/import", { proxy, files: [file] }, 400)).error, /代理名/)
-  assert.deepEqual(calls, [])
+  const submit = web.importFiles
+  web.importFiles = async (...args) => {
+    assert.deepEqual(await snapshot(), before)
+    return submit(...args)
+  }
+  const body = { proxy: { ...proxy, name: " Tokyo ", password: "private-other" }, files: [{ token: file.token }] }
+  const added = await post("accounts/import", body)
+  assert.equal(added.proxy_name, "Tokyo (2)")
+  assert.equal(added.results[0].proxy_name, added.proxy_name)
+  assert.equal(added.results[0].proxy_bound, true)
+  web.importFiles = submit
+  const reused = await post("accounts/import", body)
+  assert.equal(reused.proxy_id, added.proxy_id)
+  assert.equal(reused.proxy_name, added.proxy_name)
+  const settings = await load("settings")
+  assert.deepEqual(settings.proxies.slice(0, -1), earlier)
+  assert.equal(settings.proxies.at(-1).name, added.proxy_name)
+  assert.equal(settings.proxyNames[added.proxy_id], added.proxy_name)
+})
+
+linux("OAuth renames a matching connection with a shared name only after success", async t => {
+  const other = { id: "other", name: " TOKYO ", url: "http://other.example:3128" }
+  const { post, snapshot, load } = await fixture(t, [saved, other])
+  const before = await snapshot()
+  const start = await post("oauth/start", { proxy })
+  assert.equal(start.proxy_name, saved.name)
   assert.deepEqual(await snapshot(), before)
+  const done = await post("oauth/" + start.session_id + "/callback", { code: "private-code" })
+  assert.equal(done.proxy_bound, true)
+  assert.equal(done.proxy_id, saved.id)
+  assert.equal(done.proxy_name, "Tokyo (1)")
+  assert.deepEqual((await load("settings")).proxies, [{ ...saved, name: done.proxy_name }, other])
 })
 
 linux("multiple identical saved connections cannot silently select or rename one", async t => {
@@ -979,8 +1024,8 @@ linux("validate all account files before adding or renaming an inline proxy", as
   assert.deepEqual(await snapshot(), before)
 })
 
-linux("overlapping requests share a newly created proxy only when its name and connection match", async t => {
-  const { post, web, publish, load } = await fixture(t)
+async function overlappingImports(t, initial, choices) {
+  const { post, web, publish, load } = await fixture(t, initial)
   const seen = []
   let release
   const gate = new Promise(resolve => { release = resolve })
@@ -989,20 +1034,40 @@ linux("overlapping requests share a newly created proxy only when its name and c
     await gate
     return [{ status: "added", user: JSON.parse(text).id_token_email }]
   }
-  const jobs = [file, otherFile].map(record => post("accounts/import", { proxy, files: [record] }))
+  const jobs = [file, otherFile].map((record, i) => post("accounts/import", { proxy: choices[i], files: [record] }))
   try {
     await waitFor(() => seen.length === 2)
-    assert.ok(seen[0] === seen[1] && seen[0].includes("proxy.example"))
-    assert.deepEqual((await load("settings")).proxies, [])
+    assert.deepEqual((await load("settings")).proxies, initial)
     await publish([login, otherLogin])
   } finally { release() }
   const [a, b] = await Promise.all(jobs)
   assert.equal(a.results[0].proxy_bound, true)
   assert.equal(b.results[0].proxy_bound, true)
+  return { a, b, load, seen }
+}
+
+linux("overlapping requests share a newly created proxy only when its name and connection match", async t => {
+  const { a, b, load, seen } = await overlappingImports(t, [], [proxy, proxy])
+  assert.ok(seen[0] === seen[1] && seen[0].includes("proxy.example"))
   assert.equal(a.proxy_id, b.proxy_id)
   assert.equal((await load("settings")).proxies.length, 1)
   assert.deepEqual((await load("providers")).providers[0].accountProxies,
     { "new@example.com": "@" + a.proxy_id, "other@example.com": "@" + a.proxy_id })
+})
+
+linux("overlapping connections with the same name advance the suffix before binding", async t => {
+  const choices = ["first.example", "second.example"].map(host => ({ ...proxy, host }))
+  const { a, b, load } = await overlappingImports(t, [saved], choices)
+  assert.notEqual(a.proxy_id, b.proxy_id)
+  assert.deepEqual([a.proxy_name, b.proxy_name].sort(), ["Tokyo (1)", "Tokyo (2)"])
+  const { proxies } = await load("settings")
+  assert.equal(proxies.length, 3)
+  for (const [i, result] of [a, b].entries()) {
+    const stored = proxies.find(p => p.id === result.proxy_id)
+    assert.equal(stored.url, "socks5h://" + choices[i].host + ":1080")
+    assert.equal(stored.name, result.proxy_name)
+    assert.equal(result.results[0].proxy_name, stored.name)
+  }
 })
 
 linux("a concurrent login can change both files without replaying Web or losing either binding", async t => {

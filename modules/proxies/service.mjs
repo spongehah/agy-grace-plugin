@@ -328,14 +328,31 @@ function identity(url, user, pass) {
   return JSON.stringify([url, (user ?? '').trim(), (pass ?? '').trim()])
 }
 
-function importPlan(settings, payload) {
+// An inline proxy can keep its own name. Every other saved ID, including a
+// group, occupies its name. Rechecks advance the number instead of nesting it.
+function enrollmentName(name, saved, match) {
+  const taken = new Set()
+  for (const p of saved) {
+    if (p !== match) taken.add(p.name.trim().toLowerCase())
+  }
+  if (!taken.has(name.toLowerCase())) return name
+  const suffix = / \(([1-9]\d*)\)$/.exec(name)
+  const number = Number(suffix?.[1])
+  const numbered = Number.isSafeInteger(number + taken.size)
+  const base = numbered ? name.slice(0, suffix.index) : name
+  let next = numbered ? number + 1 : 1
+  do { name = base + ' (' + next++ + ')' } while (taken.has(name.toLowerCase()))
+  return name
+}
+
+function importPlan(settings, payload, inline = false) {
   if (!Array.isArray(payload?.proxies) ||
       ![undefined, '', 'sub2api-data', 'sub2api-bundle'].includes(payload.type) ||
       ![undefined, 0, 1].includes(payload.version)) {
     throw new Error('请选择 sub2api 导出的代理 JSON 文件')
   }
   const saved = savedProxies(settings)
-  const names = new Set(saved.map(p => p.name.trim().toLowerCase()))
+  const names = inline ? null : new Set(saved.map(p => p.name.trim().toLowerCase()))
   const existing = new Map()
   const endpoints = new Set()
   for (const proxy of saved) {
@@ -366,14 +383,17 @@ function importPlan(settings, payload) {
       row.reason = '已有多个相同连接，无法确定复用目标'
       continue
     }
-    const name = row.name.toLowerCase()
     if (proxy) matches.set(row.index, proxy.id)
-    // Reserve old names too so every subset of selectable rows is valid.
-    if (names.has(name) && proxy?.name.trim().toLowerCase() !== name) {
-      row.reason = '代理名已被占用，请修改名称后重新预览'
-      continue
+    if (inline) row.name = enrollmentName(row.name, saved, proxy)
+    else {
+      // Reserve old names too so every subset of selectable rows is valid.
+      const name = row.name.toLowerCase()
+      if (names.has(name) && proxy?.name.trim().toLowerCase() !== name) {
+        row.reason = '代理名已被占用，请修改名称后重新预览'
+        continue
+      }
+      names.add(name)
     }
-    names.add(name)
     if (!proxy) {
       row.action = 'add'
       const endpoint = row.url.split('://')[1]
@@ -421,21 +441,15 @@ export function applyImport(settings, providers, payload, indices) {
 // Preview a single connection without allocating an ID or writing settings.
 export function planOne(settings, providers, proxy) {
   const payload = { proxies: [proxy] }
-  const plan = importPlan(settings, payload)
+  const plan = importPlan(settings, payload, true)
   const row = plan.rows[0]
   if (row.action === 'error' || row.action === 'skip') throw problem(row.reason)
-  const id = plan.matches.get(0) ?? null
-  // Even a matching connection cannot claim a name shared with another saved ID.
-  const name = row.name.toLowerCase()
-  if (id && settings.proxies.some(p => p.id !== id && p.name.trim().toLowerCase() === name)) {
-    throw problem('代理名已被占用，请修改名称后重试')
-  }
-  return { action: row.action, id, url: row.url }
+  return { action: row.action, id: plan.matches.get(0) ?? null, name: row.name, url: row.url }
 }
 
 export function importOne(settings, providers, proxy) {
   const payload = { proxies: [proxy] }
-  const plan = importPlan(settings, payload)
+  const plan = importPlan(settings, payload, true)
   const { count } = applyPlan(settings, payload, [0], plan)
   const id = plan.matches.get(0)
   const saved = settings.proxies.find(p => p.id === id)

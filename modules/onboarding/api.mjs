@@ -280,6 +280,13 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
   async function handle(req, path) {
     if (req.method === "GET" && path === "/proxies") return enrollment.proxies(listQuery(req, ["q", "proxy_id"]))
     if (req.method === "GET" && path === "/accounts") return enrollment.accounts(listQuery(req, ["user", "account_id", "pin"]), web)
+    if (req.method === "POST" && path === "/accounts/refresh") {
+      const body = await readBody(req)
+      if (Object.keys(body).length !== 1 || typeof body.account_id !== "string" || !body.account_id.trim()) {
+        throw problem("请仅提交一个非空字符串 account_id")
+      }
+      return enrollment.refreshAccount(body.account_id.trim())
+    }
     if (req.method === "POST" && path === "/oauth/start") return start(await readBody(req))
     const match = /^\/oauth\/([a-zA-Z0-9_-]+)(?:\/(callback|cancel))?$/.exec(path)
     if (!match || req.method !== (match[2] ? "POST" : "GET")) throw notFound()

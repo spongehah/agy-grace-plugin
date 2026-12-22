@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { problem } from "../../core/gateway.mjs"
-import { accountStatus, accountSummary } from "./status.mjs"
+import { accountStatus, accountSummary, quotaDetails } from "./status.mjs"
 import { accountPage, pageOf } from "./list.mjs"
 import { importIndices } from "../proxies/preview.mjs"
 import { periods } from "../../core/periods.mjs"
@@ -424,7 +424,7 @@ export function createManager(store, gateway, directory) {
     const { quotas, misses } = await quotaFiles()
     const entry = quotas?.[provider + "/" + key]
     const miss = misses?.[provider + "|" + key]?.at(-1)
-    return { at: entry?.quota?.windows?.length ? Date.parse(entry.at) || 0 : 0,
+    return { entry, at: entry?.quota?.windows?.length ? Date.parse(entry.at) || 0 : 0,
       failure: miss?.why ? digest([miss.to, miss.why]) : null }
   }
 
@@ -435,21 +435,34 @@ export function createManager(store, gateway, directory) {
     const after = await quotaReading(provider, login.key)
     const failed = result?.failed || (after.failure && after.failure !== before.failure)
     const outcome = after.at > before.at ? "updated" : failed ? "failed" : "unchanged"
-    return { ok: outcome !== "failed", outcome }
+    return { outcome, entry: after.entry }
   }
 
   const refreshSnapshot = groupedRead(snapshot)
-  const refresh = quotaRefresh(async ids => {
+  const { refresh: refreshOne, ...batch } = quotaRefresh(async ids => {
     const snap = await refreshSnapshot()
     return { provider: snap.provider.id, logins: selected(snap, ids) }
   }, readQuota)
+  // Both entry points reserve the same account. Only the external API needs
+  // the windows from the exact snapshot used to determine the outcome.
+  async function refresh({ id }) {
+    const { outcome } = await refreshOne({ id })
+    return { ok: outcome !== "failed", outcome }
+  }
+
+  async function refreshAccount(account_id) {
+    const { outcome, entry } = await refreshOne({ id: account_id })
+    return { account_id, outcome, ...quotaDetails(entry) }
+  }
+
   const tests = connectionTests(gateway, async ids => {
     const snap = await snapshot()
     return { provider: snap.provider.id, logins: selected(snap, ids) }
   })
   const enrollment = createEnrollment(snapshot, config, assignProxy, writeProxies, gateway, store)
   const probe = createProbe(store)
-  return { state, proxyoptions, lanes, costs, usage: stats, ...refresh, ...tests, enrollment, probe, probebatch: probe.batch,
+  return { state, proxyoptions, lanes, costs, usage: stats, refresh, ...batch, ...tests,
+    enrollment: { ...enrollment, refreshAccount }, probe, probebatch: probe.batch,
     hasAdmin: () => gateway.hasAdmin(), admin: ({ key }) => gateway.configure(key),
     saveproxy: data => editProxies(data, false), deleteproxies: data => editProxies(data, true),
     preview: data => imports(data, false), import: data => imports(data, true),

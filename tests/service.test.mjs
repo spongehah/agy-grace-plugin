@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
+import { createExternalAPI } from "../core/external-api.mjs"
 import { createGateway } from "../core/gateway.mjs"
 import { createStore } from "../core/storage.mjs"
 import { createManager } from "../modules/accounts/service.mjs"
@@ -253,6 +254,67 @@ async function heldBatch({ manager, gateway, calls }, options, inspect, answer =
   }
   return finished
 }
+
+test("external quota refresh shares UI reservations and returns only the selected account's safe snapshot", () => fixture(async context => {
+  const { manager, gateway, dir, save } = context
+  const api = createExternalAPI(manager.enrollment, { directory: dir, webFactory: () => ({ async verify() {} }) })
+  const key = "A_".repeat(20)
+  await api.configure({ enabled: true, web_url: "http://127.0.0.1:3430", web_key: "hidden-web", api_key: key })
+  async function refresh(account_id, status = 200) {
+    const response = await api.handle(new Request("http://127.0.0.1:3487/v1/agy/accounts/refresh", {
+      method: "POST", headers: { authorization: "Bearer " + key, "content-type": "application/json" },
+      body: JSON.stringify({ account_id }),
+    }))
+    assert.equal(response.status, status)
+    const body = await response.json()
+    assert.doesNotMatch(JSON.stringify(body), /hidden|@x|(?:A_){20}/)
+    return body
+  }
+
+  await refresh("missing", 409)
+  await heldBatch(context, { ids: ["0"] }, async () => {
+    gateway.refresh = async () => assert.fail("a reserved login cannot start a second refresh")
+    await refresh("0", 409)
+  })
+
+  const at = new Date().toISOString()
+  const old = new Date(Date.now() - 60_000).toISOString()
+  const quotas = {
+    "agy-cli/a@x": { at: old, quota: { windows: [{ name: "old", used: 80 }] } },
+    "agy-cli/b@x": { at, quota: { windows: [{ name: "hidden", used: 99 }] } },
+  }
+  await save("quotas", quotas)
+  const calls = []
+  gateway.refresh = async (...args) => {
+    calls.push(args)
+    if (calls.length === 1) {
+      quotas["agy-cli/a@x"] = { at, quota: { error: "hidden", windows: [
+        { pool: "Gemini", name: "5 hours", used: 25 },
+        { pool: "Claude", name: "7 days", used: 100, resetsAt: old },
+      ] },
+        spans: [{ span: 18_000e9, models: ["gemini-pro"] }] }
+      await save("quotas", quotas)
+    }
+    return { failed: calls.length === 3, error: "hidden" }
+  }
+  // An unchanged or failed attempt must retain the last successful reading.
+  for (const outcome of ["updated", "unchanged", "failed"]) {
+    const result = await refresh("0")
+    assert.deepEqual(result, { account_id: "0", outcome, quota_updated_at: at, quota_windows: [
+      { pool: "Gemini", name: "5 hours", used: 25, remaining: 75, exhausted: false, span_seconds: 18_000,
+        models: ["gemini-pro"], resets_at: null, stale: false },
+      { pool: "Claude", name: "7 days", used: null, remaining: null, exhausted: null, span_seconds: null,
+        models: [], resets_at: old, stale: true },
+    ] })
+    const listing = await api.handle(new Request("http://127.0.0.1:3487/v1/agy/accounts?account_id=0", {
+      headers: { authorization: "Bearer " + key },
+    }))
+    const { data: [account] } = await listing.json()
+    assert.equal(result.quota_updated_at, account.quota_updated_at)
+    assert.deepEqual(result.quota_windows, account.quota_windows)
+  }
+  assert.deepEqual(calls, Array(3).fill(["agy-cli", "A@x"]))
+}))
 
 test("quota batches reject competing refreshes and stop only work still queued", () => fixture(async context => {
   const { manager, calls } = context

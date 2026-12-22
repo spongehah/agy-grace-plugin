@@ -123,6 +123,28 @@ test("onboarding starts disabled, accepts only its own bearer and refuses browse
   assert.equal(calls.reads, 2)
 }))
 
+test("quota refresh accepts only one Grace account ID through the authenticated POST route", fixture(async ({ api, enrollment, request, ok }) => {
+  const path = "accounts/refresh"
+  const body = { account_id: account.id }
+  const seen = []
+  enrollment.refreshAccount = async id => {
+    seen.push(id)
+    return { account_id: id, outcome: "unchanged", quota_updated_at: null, quota_windows: [] }
+  }
+  assert.equal((await request(path, body)).status, 401)
+  await api.configure(config)
+  assert.equal((await request(path, body, { authorization: "Bearer " + config.web_key })).status, 401)
+  assert.equal((await request(path, body, { origin: "null" })).status, 403)
+  assert.equal((await request(path)).status, 404)
+  assert.equal((await request(path, body, { "content-type": "text/plain" })).status, 415)
+  for (const input of [{}, { account_id: " " }, { account_id: 1 }, { account_id: ["a"] }, { ...body, user: "b@x" }]) {
+    assert.equal((await request(path, input)).status, 400)
+  }
+  assert.deepEqual(seen, [])
+  assert.deepEqual(await ok(path, body), { ...body, outcome: "unchanged", quota_updated_at: null, quota_windows: [] })
+  assert.deepEqual(seen, [account.id])
+}))
+
 test("proxy pages retain saved order, default to 100 and clamp at 1000", fixture(async ({ api, enrollment, ok }) => {
   await api.configure(config)
   const rows = Array.from({ length: 1003 }, (_, i) => ({ id: "px" + i, name: "Proxy " + i }))

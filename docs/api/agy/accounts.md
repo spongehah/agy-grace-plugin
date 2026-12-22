@@ -8,6 +8,7 @@
 | --- | --- |
 | `GET /proxies` | [筛选和分页查询命名代理](#代理筛选与分页) |
 | `GET /accounts` | [筛选和分页查询账号](#账号筛选与分页)，查看[官方额度与网关冷却](#官方额度与网关冷却) |
+| `POST /accounts/refresh` | [刷新单个账号的官方额度](#刷新单个账号的官方额度)，直接取得最新窗口 |
 | `POST /oauth/start` | 发起 Google 登录 |
 | `GET /oauth/{session_id}` | 查询授权链接及登录结果 |
 | `POST /oauth/{session_id}/callback` | 提交授权码或完整回调地址 |
@@ -144,7 +145,7 @@ GET /v1/agy/accounts?pin=agy-cli%2F0123456789abcdef
 
 ### 官方额度与网关冷却
 
-只有账号列表返回这些字段。时间均为 ISO 8601 格式的 UTC 时间。**查询不会主动刷新官方额度。** 即使对话成功且网关已记录 Token 用量，官方额度仍可能停留在上次读数。需要新读数时，可在插件账号列表中点击「刷新」。
+账号列表和[单账号刷新](#刷新单个账号的官方额度)返回相同格式的 `quota_updated_at` 和 `quota_windows`。网关冷却信息仅在账号列表返回。时间均为 ISO 8601 格式的 UTC 时间。**查询不会主动刷新官方额度。** 即使对话成功且网关已记录 Token 用量，官方额度仍可能停留在上次读数。
 
 `quota_updated_at` 是本机最近一次成功读取该账号官方额度的时间，未知时为 `null`。额度快照缺失或不可读时，`quota_windows` 为 `[]`。每个窗口的字段如下。
 
@@ -168,6 +169,60 @@ GET /v1/agy/accounts?pin=agy-cli%2F0123456789abcdef
 | `unavailable` | 无法获取实时状态，且快照缺失或不可读。此时 `cooldowns` 为空，实际冷却状态未知。 |
 
 按模型筛选时，先检查 `on`，再排除账号级冷却和目标模型的冷却，最后检查目标模型适用的各个额度窗口。任一适用窗口耗尽都可能限制请求，多个窗口的百分比不能相加。上例中 Gemini 池仍有 37.5% 额度，但 `gemini-3.8-flash` 暂时被限流。另一个池的周额度耗尽不影响 Gemini。
+
+### 刷新单个账号的官方额度
+
+`POST /v1/agy/accounts/refresh` 在当前请求内等待刷新结果。响应直接包含该账号的额度窗口，无需再调用 `GET /accounts`。此操作与插件账号列表的「刷新」共用同一流程，读取官方额度，不重新计算网关 Token 用量。
+
+请求体只接受一个字段 `account_id`，值为非空字符串。使用账号列表的 `data[].id`、文件导入的 `results[].account_id` 或 OAuth 完成时的 `account_id`。请勿传入邮箱、网关 `pin` 或账号数组。
+
+```bash
+curl -sS 'http://127.0.0.1:3487/v1/agy/accounts/refresh' \
+  -H "Authorization: Bearer $GRACE_API_KEY" \
+  -H 'Content-Type: application/json' \
+  --data '{"account_id":"abc123"}'
+```
+
+刷新成功时，`quota_updated_at` 和 `quota_windows` 来自同一次刷新后的快照，字段、单位和空值规则与[账号列表的官方额度](#官方额度与网关冷却)一致。以下示例假定刷新时间为 `2026-12-22T03:00:00Z`。
+
+```json
+{
+  "account_id": "abc123",
+  "outcome": "updated",
+  "quota_updated_at": "2026-12-22T03:00:00.000Z",
+  "quota_windows": [
+    {
+      "pool": "Gemini",
+      "name": "5 hours",
+      "span_seconds": 18000,
+      "models": ["gemini-3.8-flash", "gemini-4-argon"],
+      "used": 62.5,
+      "remaining": 37.5,
+      "exhausted": false,
+      "resets_at": "2026-12-22T05:00:00.000Z",
+      "stale": false
+    }
+  ]
+}
+```
+
+**HTTP 200 时先检查 `outcome`。** 只有 `updated` 表示取得了新读数。即使刷新成功，也应逐个检查窗口的 `stale` 和 `remaining`。
+
+| `outcome` | 含义 |
+| --- | --- |
+| `updated` | 该账号的额度读取时间已推进，返回最新窗口。 |
+| `unchanged` | 未取得更新的读数，例如短时间内重复刷新。额度百分比相同也可能是新读数，应以读取时间为准。 |
+| `failed` | 网关报告该账号读取失败，或本机记录了新的失败。 |
+
+后两种结果仍返回最近保存的额度快照。没有快照时，`quota_updated_at` 为 `null`，`quota_windows` 为 `[]`。请勿将空窗口当作满额。当前宿主对同一账号的刷新有 30 秒间隔，建议至少间隔 30 秒再试。网关请求超时为 40 秒，请为客户端和反向代理留出额外时间。
+
+| HTTP 状态码 | 处理方式 |
+| --- | --- |
+| 400、415 | 检查 `account_id` 和 JSON 请求格式。 |
+| 409 | 账号不存在、已变更或正在单独或批量刷新。核对账号 ID 或等待当前刷新结束。 |
+| 502、503 | 网关拒绝请求、响应异常或未能及时响应。先检查网关及账号状态。 |
+
+认证和其他错误见[请求与响应](../README.md#请求与响应)。
 
 ### 指定网关请求使用的账号
 

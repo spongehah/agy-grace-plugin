@@ -31,7 +31,7 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
   const imports = concurrency(env.AGY_CLI_IMPORT_CONCURRENCY, 4)
   const logins = concurrency(env.AGY_CLI_OAUTH_CONCURRENCY, 8)
   const queue = createImportQueue(directory, imports)
-  let configuring = false, oauthRequests = 0
+  let configuring = false, activeRequests = 0
   let listenError, retry
   const listener = createListener(handle, isCurrent)
   const endpoint = "http://127.0.0.1:" + port + root
@@ -66,10 +66,9 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
     })
   }
 
-  // A configuration change can revoke idle sessions, but must not replace
-  // the Web client during a start, callback, cancellation or status check.
+  // Keep the listener and client alive during OAuth and single-account refreshes.
   async function updateConfig(task) {
-    if (oauthRequests) throw problem("正在处理授权请求，请稍后再更新对外 API 配置", 409)
+    if (activeRequests) throw problem("正在处理授权或额度刷新请求，请稍后再更新对外 API 配置", 409)
     return queue.exclusive(async () => {
       configuring = true
       try { return await task() }
@@ -168,9 +167,9 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
         result.results = await enrollment.withPins(provider, result.results)
         return json(result)
       }
-      oauthRequests++
+      activeRequests++
       try { return json(await ops.handle(req, path)) }
-      finally { oauthRequests-- }
+      finally { activeRequests-- }
     } catch (error) {
       if (error?.code === "import_queue_timeout") {
         const { code, queue_timeout_seconds } = error
@@ -194,5 +193,5 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
       throw problem("请使用独立的 Admin 密钥")
     }
   }
-  return { configure, handle, checkAdmin, restore, inUse: () => queue.inUse() || oauthRequests > 0 || !!runtime?.ops.active() }
+  return { configure, handle, checkAdmin, restore, inUse: () => queue.inUse() || activeRequests > 0 || !!runtime?.ops.active() }
 }

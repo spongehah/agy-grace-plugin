@@ -78,10 +78,8 @@ function savedRests(key, rests, notices, now) {
   return active
 }
 
-// Official readings and gateway cooldowns are independent. Never expose a
-// raw error, verification link, login key or historical notice to a caller.
-export function accountLimits(id, key, { quotas, live, rests }, now = Date.now()) {
-  const entry = quotas?.[id + "/" + key]
+// Listing and refresh share the same public fields, never raw quota errors or links.
+export function quotaDetails(entry, now = Date.now()) {
   const quota_windows = []
   visitWindows(entry, now, (row, meta, pool, used, reset, stale) => {
     const model = windowModel(row, meta)
@@ -92,6 +90,11 @@ export function accountLimits(id, key, { quotas, live, rests }, now = Date.now()
       exhausted: used === null ? null : used === 100, resets_at: timestamp(reset), stale,
     })
   })
+  return { quota_updated_at: iso(entry?.at), quota_windows }
+}
+
+// Official readings and gateway cooldowns are independent.
+export function accountLimits(id, key, { quotas, live, rests }, now = Date.now()) {
   const rows = live ? list(live[key]) : savedRests(id + "@" + key, rests, null, now)
   const cooldowns = []
   for (const row of rows) {
@@ -103,7 +106,7 @@ export function accountLimits(id, key, { quotas, live, rests }, now = Date.now()
       status: Number.isInteger(row.status) && row.status >= 100 && row.status <= 599 ? row.status : null,
     })
   }
-  return { quota_updated_at: iso(entry?.at), quota_windows, cooldowns,
+  return { ...quotaDetails(quotas?.[id + "/" + key], now), cooldowns,
     cooldown_source: live ? "live" : rests ? "file" : "unavailable" }
 }
 

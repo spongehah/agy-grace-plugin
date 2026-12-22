@@ -1,5 +1,6 @@
 const list = value => Array.isArray(value) ? value : []
 const text = value => typeof value === "string" ? value.trim() : ""
+export const planOf = record => text(record?.plan)
 const restLabels = new Map([
   ["quota", "配额耗尽"], ["verify", "需验证"], ["auth", "认证失败"], ["restricted", "账号受限"],
 ])

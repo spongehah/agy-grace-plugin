@@ -155,6 +155,29 @@ test("first load sees accounts reconciled during the native provider listing", (
   assert.equal(data.accounts.length, 2)
 }))
 
+test("Web account plans prefer live, saved login, auth metadata and then quota in that order", () => fixture(async ({ manager, gateway, load, save }) => {
+  const rows = await load("logins")
+  rows[0].plan = rows[1].plan = "Saved"
+  await save("logins", rows)
+  const auth = await load("plugin-auth")
+  for (const [i, plan] of ["Older", "Older", "Google AI Pro · Trial", " ", { key: "hidden" }].entries()) {
+    auth[rows[i].home].metadata = { email: rows[i].user, plan }
+  }
+  await save("plugin-auth", auth)
+  await save("quotas", {
+    "agy-cli/2@x": { quota: { plan: "Older" } },
+    "agy-cli/3@x": { quota: { plan: "Google AI Ultra" } },
+  })
+  gateway.live = async () => ({ account: { logins: [{ user: "a@x", plan: "Live" }] } })
+  const state = await manager.state()
+  assert.deepEqual(Object.fromEntries(state.accounts.map(row => [row.id, row.plan])), {
+    0: "Live", 1: "Saved", 2: "Google AI Pro · Trial", 3: "Google AI Ultra", 4: "",
+  })
+  assert.doesNotMatch(JSON.stringify(state), /hidden/)
+  const filtered = await manager.state({ plan: "Google AI Pro · Trial", pageSize: 1 })
+  assert.deepEqual(filtered.accounts.map(row => row.id), ["2"])
+}, 5))
+
 test("account operations are scoped and keep the last active login", () => fixture(async ({ manager, calls }) => {
   const { revision } = await manager.state()
   await assert.rejects(manager.toggle({ revision, ids: ["0", "1"], on: false }), { status: 400 })

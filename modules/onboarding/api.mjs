@@ -145,7 +145,7 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
       const user = typeof state.user === "string" ? state.user.trim() : ""
       const bound = await bindings(flow.ctx, user ? [user] : [], true)
       const account = accountResult(bound.get(user.toLowerCase()))
-      const [pinned] = await enrollment.withPins(flow.ctx.provider, [account])
+      const [pinned] = await enrollment.withPlansAndPins(flow.ctx.provider, [account])
       Object.assign(out, pinned)
       if (!out.proxy_bound) {
         const detail = reason(flow.ctx, state, [flow.native, submitted])

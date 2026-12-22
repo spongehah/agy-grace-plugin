@@ -170,7 +170,7 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
         }
         // Release the import slot before the read-only gateway lookup.
         const { provider, ...result } = imported
-        result.results = await enrollment.withPins(provider, result.results)
+        result.results = await enrollment.withPlansAndPins(provider, result.results)
         return json(result)
       }
       activeRequests++

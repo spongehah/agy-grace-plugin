@@ -1,7 +1,7 @@
 import { problem } from "../../core/gateway.mjs"
 import { maskValues } from "../../core/diagnostic.mjs"
 import { gatewayLogins } from "../accounts/pins.mjs"
-import { accountLimits } from "../accounts/status.mjs"
+import { accountLimits, planOf } from "../accounts/status.mjs"
 import { deleteProxies, importOne, listProxies, planOne, savedProxies } from "../proxies/service.mjs"
 
 const userKey = user => user.trim().toLowerCase()
@@ -87,10 +87,20 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     } catch { return null } // A lookup failure must never replay a committed import.
   }
 
-  async function withPins(provider, items) {
+  // A list page already needs the quota file for its windows. Enrollment
+  // reads it once per batch only if a confirmed login lacks a plan.
+  async function withPlansAndPins(provider, items, pin, quotaFile) {
     const users = new Set(items.filter(item => item.user).map(item => userKey(item.user)))
-    const logins = users.size ? await catalog(provider, users) : null
-    return items.map(item => ({ ...item, pin: logins?.get(userKey(item.user ?? ""))?.pin ?? null }))
+    const [logins, readings] = await Promise.all([
+      !pin && users.size ? catalog(provider, users) : null,
+      quotaFile ?? (items.some(item => item.user && !item.plan) ? saved("quotas.json") : null),
+    ])
+    return items.map(item => {
+      if (!item.user) return { ...item, pin: null }
+      const key = userKey(item.user)
+      return { ...item, plan: item.plan || planOf(readings?.[provider + "/" + key]?.quota),
+        pin: pin || logins?.get(key)?.pin || null }
+    })
   }
 
   async function saved(name) {
@@ -140,9 +150,9 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     // Only assemble account details for the requested page.
     const items = selected.map(row => ({ ...identity(snap, row),
       name: provider.accountNames?.[row.key] || row.user, on: row.on }))
+    const quotaFile = saved("quotas.json")
     const [pinned, quotas, active] = await Promise.all([
-      pin ? items.map(item => ({ ...item, pin })) : withPins(provider.id, items),
-      saved("quotas.json"), cooldowns(provider.id, web),
+      withPlansAndPins(provider.id, items, pin, quotaFile), quotaFile, cooldowns(provider.id, web),
     ])
     const limits = { quotas, ...active }
     const now = Date.now()
@@ -301,5 +311,5 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     })
   }
 
-  return { proxies, accounts, identities, withPins, prepare, check, bind }
+  return { proxies, accounts, identities, withPlansAndPins, prepare, check, bind }
 }

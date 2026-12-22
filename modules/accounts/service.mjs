@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { problem } from "../../core/gateway.mjs"
-import { accountStatus, accountSummary, quotaDetails } from "./status.mjs"
+import { accountStatus, accountSummary, planOf, quotaDetails } from "./status.mjs"
 import { accountPage, pageOf } from "./list.mjs"
 import { importIndices } from "../proxies/preview.mjs"
 import { periods } from "../../core/periods.mjs"
@@ -47,7 +47,8 @@ function accounts(logins, auth) {
     const seen = typeof l.seen === "string" ? Date.parse(l.seen) : NaN
     return { id, user, key, home: l.home, first: first === l, on: first === l || !!l.on || !!resumes,
       joinedAt: seen > 0 ? new Date(seen).toISOString() : null,
-      plan: l.plan, lapsed: l.lapsed, paused: !!l.paused, offUntil: l.offUntil }
+      // Usage may have updated the login since the plugin reported its sign-in plan.
+      plan: planOf(l) || planOf(auth[l.home]?.metadata), lapsed: l.lapsed, paused: !!l.paused, offUntil: l.offUntil }
   })
 }
 
@@ -222,7 +223,7 @@ export function createManager(store, gateway, directory) {
     const context = { ...files, id, provider, live, now }
     const quota = l => files.quotas?.[id + "/" + l.key]?.quota
     const name = l => provider.accountNames?.[l.key] || l.user
-    const plan = l => byUser.get(l.key)?.plan || l.plan || quota(l)?.plan || ""
+    const plan = l => planOf(byUser.get(l.key)) || l.plan || planOf(quota(l))
     async function readUsage(items, sort, period) {
       if (!items.length) return new Map()
       try { return await usage(id, settings, now, { keys: items.map(l => l.key), sort, period }) }

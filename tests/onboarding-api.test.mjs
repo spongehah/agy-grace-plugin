@@ -56,7 +56,7 @@ const fixture = (run, env = {}) => async () => {
       },
     }
     const enrollment = {
-      async withPins(provider, items) { return items.map(item => ({ ...item, pin: null })) },
+      async withPlansAndPins(provider, items) { return items.map(item => ({ ...item, pin: null })) },
       async identities() { return [{ ...account, plan: "Pro", proxy_id: "direct", proxy_name: null }] },
       async accounts() { calls.reads++; return { data: [account], total: 1, page: 1, pageSize: 100 } },
       async proxies() { calls.reads++; return { data: [proxy], total: 1, page: 1, pageSize: 100 } },

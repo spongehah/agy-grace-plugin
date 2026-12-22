@@ -417,6 +417,64 @@ const gatewayRow = (user, id, provider = "agy-cli") => ({
 const firstPin = gatewayRow(" new@EXAMPLE.COM ", "abcdef0123456789")
 const otherPin = gatewayRow(otherLogin.user, "0123456789abcdef")
 
+linux("import and account listing resolve plans by auth slot and provider-scoped quota", async t => {
+  const { post, save, load, publish, web, getAccounts, store } = await fixture(t)
+  const read = store.read.bind(store)
+  let quotaReads = 0
+  store.read = (name, ...args) => {
+    if (name === "quotas.json") quotaReads++
+    return read(name, ...args)
+  }
+  // A custom endpoint owns agy-cli, so its quota must never supply a plugin plan.
+  await save("providers", { providers: [{ id: "agy-cli", chat: "https://custom.example" }] })
+  web.importFiles = async () => {
+    await publish([otherLogin, login])
+    const auth = await load("plugin-auth")
+    auth[otherLogin.home].metadata.plan = "Google AI Pro · Trial"
+    auth[login.home].metadata.plan = ""
+    await save("plugin-auth", auth)
+    await save("quotas", {
+      "agy-cli/new@example.com": { quota: { plan: "private-unrelated" } },
+      "agy-cli-plugin/new@example.com": { quota: { plan: "Google AI Ultra" } },
+      "agy-cli-plugin/other@example.com": { quota: { plan: "Older" } },
+    })
+    return [login, otherLogin].map(({ user }) => ({ status: "added", user }))
+  }
+  const send = () => post("accounts/import", { proxy_id: "direct", files: [file, otherFile] })
+  for (const status of ["added", "exists"]) {
+    const { results } = await send()
+    assert.deepEqual(results.map(r => [r.status, r.account_id, r.plan]), [
+      [status, login.id, "Google AI Ultra"], [status, otherLogin.id, "Google AI Pro · Trial"],
+    ])
+  }
+  assert.deepEqual((await getAccounts()).map(r => [r.id, r.plan]), [
+    [otherLogin.id, "Google AI Pro · Trial"], [login.id, "Google AI Ultra"],
+  ])
+  assert.equal(quotaReads, 3) // One per batch and one shared with the list's quota windows.
+  const auth = await load("plugin-auth")
+  auth[login.home].metadata.plan = "Google AI Pro"
+  await save("plugin-auth", auth)
+  assert.equal((await send()).results[0].plan, "Google AI Pro")
+  assert.equal(quotaReads, 3)
+})
+
+linux("OAuth completion reads the new auth slot before falling back to quota", async t => {
+  for (const plan of ["Google AI Pro", ""]) {
+    const { post, web, load, save } = await fixture(t)
+    const callback = web.callback
+    web.callback = async () => {
+      await callback()
+      const auth = await load("plugin-auth")
+      auth[login.home].metadata.plan = plan
+      await save("plugin-auth", auth)
+      await save("quotas", { "agy-cli/new@example.com": { quota: { plan: "Google AI Ultra" } } })
+    }
+    const { session_id } = await post("oauth/start", { proxy_id: "direct" })
+    const done = await post("oauth/" + session_id + "/callback", { code: "private-code" })
+    assert.equal(done.plan, plan || "Google AI Ultra")
+  }
+})
+
 linux("OAuth caches the completed login's plan, gateway pin and assigned proxy", async t => {
   const { post, web, publish, lookups } = await fixture(t, [saved], () => [firstPin, otherPin])
   const { session_id } = await post("oauth/start", { proxy_id: saved.id })

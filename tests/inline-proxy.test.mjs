@@ -130,6 +130,8 @@ for (const first of [true, false]) {
     const id = done.proxy_id
     assert.match(id, /^px[0-9a-f]{10}$/)
     assert.equal(done.proxy_bound, true)
+    assert.equal(done.pin, null)
+    assert.equal(done.plan, "")
     const settings = await load("settings")
     assert.deepEqual(settings.proxyNames, { legacy: "Old", [id]: proxy.name })
     assert.deepEqual(settings.unrelated, [7])
@@ -386,6 +388,34 @@ const gatewayRow = (user, id, provider = "agy-cli") => ({
 const firstPin = gatewayRow(" new@EXAMPLE.COM ", "abcdef0123456789")
 const otherPin = gatewayRow(otherLogin.user, "0123456789abcdef")
 
+linux("OAuth caches the completed login's plan, gateway pin and assigned proxy", async t => {
+  const { post, web, publish, lookups } = await fixture(t, [saved], () => [firstPin, otherPin])
+  const { session_id } = await post("oauth/start", { proxy_id: saved.id })
+  const callback = web.callback
+  web.callback = async () => {
+    await callback()
+    await publish([otherLogin, { ...login, plan: "Pro" }])
+  }
+  const finish = () => post("oauth/" + session_id + "/callback", { code: "private-code" })
+  const done = await finish()
+  assert.deepEqual(done, { session_id, status: "done", user: login.user, account_id: login.id,
+    plan: "Pro", pin: firstPin.pin, proxy_id: saved.id, proxy_bound: true })
+  await publish()
+  assert.deepEqual(await finish(), done)
+  assert.deepEqual(lookups, [["agy-cli", false]])
+})
+
+linux("OAuth reports the effective proxy when the requested binding fails", async t => {
+  const { post, store, getAccounts } = await fixture(t, [saved], () => [firstPin])
+  const { session_id } = await post("oauth/start", { proxy_id: saved.id })
+  store.update = async () => { throw new Error("private-write-failure") }
+  const { error, ...done } = await post("oauth/" + session_id + "/callback", { code: "private-code" })
+  assert.ok(error)
+  assert.deepEqual(done, { session_id, status: "done", user: login.user, account_id: login.id,
+    plan: "", pin: firstPin.pin, proxy_id: "direct", proxy_bound: false })
+  assert.equal(done.proxy_id, (await getAccounts())[0].proxy_id)
+})
+
 linux("account pages keep snapshot order, count before slicing and cap the page size at 1000", async t => {
   const { publish, accountResponse, lookups, web } = await fixture(t)
   const rows = Array.from({ length: 1005 }, (_, i) => ({
@@ -554,7 +584,8 @@ linux("GET accounts exposes measured pool windows and active live cooldowns with
   assert.equal(other.cooldown_source, "live")
   assert.deepEqual(other.cooldowns, [])
   const { results } = await post("accounts/import", { proxy_id: "jp", files: [file] })
-  assert.deepEqual(results, [{ status: "exists", account_id: login.id, user: login.user, pin: firstPin.pin, proxy_bound: true }])
+  assert.deepEqual(results, [{ status: "exists", account_id: login.id, user: login.user,
+    plan: "", pin: firstPin.pin, proxy_id: "jp", proxy_bound: true }])
   assert.deepEqual(lookups, ["agy-cli"])
 })
 
@@ -619,7 +650,7 @@ linux("ambiguous, mismatched and unavailable pins leave account listing and loca
     const result = await post("accounts/import", { proxy_id: "jp", files: [file] })
     assert.equal(result.verification_proxy, "skipped")
     assert.deepEqual(result.results, [
-      { status: "exists", user: login.user, account_id: login.id, proxy_bound: true, pin: null },
+      { status: "exists", user: login.user, account_id: login.id, proxy_id: "jp", proxy_bound: true, plan: "", pin: null },
     ])
   }
   assert.deepEqual(calls, [])
@@ -661,7 +692,8 @@ linux("a local match returns the same account identity fields as an upstream imp
   }
   const send = async () => (await post("accounts/import", { proxy_id: "jp", files: [file] })).results[0]
   const added = await send()
-  assert.deepEqual(added, { status: "added", user: login.user, account_id: login.id, proxy_bound: true, pin: firstPin.pin })
+  assert.deepEqual(added, { status: "added", user: login.user, account_id: login.id,
+    proxy_id: "jp", proxy_bound: true, plan: "Pro", pin: firstPin.pin })
   assert.deepEqual(await send(), { ...added, status: "exists" })
   assert.equal(imports, 1)
   assert.deepEqual(lookups, [["agy-cli", false], ["agy-cli", false]])
@@ -675,7 +707,8 @@ linux("a confirmed existing login keeps its identity when its proxy binding fail
   const { results } = await post("accounts/import", { proxy_id: "jp", files: [file] })
   const { error, ...row } = results[0]
   assert.ok(error)
-  assert.deepEqual(row, { status: "exists", user: login.user, account_id: login.id, proxy_bound: false, pin: null })
+  assert.deepEqual(row, { status: "exists", user: login.user, account_id: login.id,
+    proxy_id: "direct", proxy_bound: false, plan: "Pro", pin: null })
   assert.deepEqual(await load("providers"), before)
   assert.deepEqual(calls, [])
 })
@@ -693,11 +726,24 @@ linux("a confirmed upstream update can have a pin even when the local binding fa
   assert.deepEqual(lookups, [["agy-cli", false]])
 })
 
+linux("a new OAuth login replaced during binding cannot supply another account's plan or pin", async t => {
+  const { post, publish, store, lookups } = await fixture(t, [saved], () => [firstPin])
+  const { session_id } = await post("oauth/start", { proxy_id: saved.id })
+  store.update = async () => {
+    await publish([{ ...login, id: "replacement", plan: "Pro" }])
+    throw new Error("simulated write conflict")
+  }
+  const { error, ...done } = await post("oauth/" + session_id + "/callback", { code: "private-code" })
+  assert.ok(error)
+  assert.deepEqual(done, { session_id, status: "done", plan: "", pin: null, proxy_id: null, proxy_bound: false })
+  assert.deepEqual(lookups, [])
+})
+
 linux("a replacement login is not reported as the original after a binding conflict", async t => {
   const { publish, post, store, calls } = await fixture(t, [saved])
   await publish()
   store.update = async () => {
-    await publish([{ ...login, id: "replacement" }])
+    await publish([{ ...login, id: "replacement", plan: "Pro" }])
     throw new Error("simulated write conflict")
   }
   const { results } = await post("accounts/import", { proxy_id: "jp", files: [file] })
@@ -705,6 +751,8 @@ linux("a replacement login is not reported as the original after a binding confl
   assert.equal(results[0].proxy_bound, false)
   assert.equal(results[0].account_id, undefined)
   assert.equal(results[0].user, undefined)
+  assert.equal(results[0].plan, "")
+  assert.equal(results[0].proxy_id, null)
   assert.equal(results[0].pin, null)
   assert.deepEqual(calls, [])
 })
@@ -799,6 +847,8 @@ linux("mixed nested files send only unknown and unnamed logins and merge results
     ["added", otherLogin.id, true], ["exists", login.id, true], ["failed", undefined, false],
   ])
   assert.deepEqual(result.results.map(row => row.pin), [otherPin.pin, firstPin.pin, null])
+  assert.deepEqual(result.results.map(row => row.proxy_id), ["direct", "direct", null])
+  assert.deepEqual(result.results.map(row => row.plan), ["", "", ""])
   assert.deepEqual(lookups, [["agy-cli", false]])
   assert.deepEqual((await load("providers")).providers[0].accountProxies,
     { "other@example.com": "direct", "new@example.com": "direct" })
@@ -950,6 +1000,8 @@ linux("a different proxy selected for the target account during binding always w
   }
   const result = await post("accounts/import", { proxy_id: "jp", files: [file] })
   assert.equal(result.results[0].proxy_bound, false)
+  assert.equal(result.proxy_id, "jp")
+  assert.equal(result.results[0].proxy_id, "direct")
   assert.equal(calls.length, 1)
   assert.equal(attempts, 1)
   assert.equal((await load("providers")).providers[0].accountProxies["new@example.com"], "direct")

@@ -57,7 +57,7 @@ const fixture = (run, env = {}) => async () => {
     }
     const enrollment = {
       async withPins(provider, items) { return items.map(item => ({ ...item, pin: null })) },
-      async identities() { return [account] },
+      async identities() { return [{ ...account, plan: "Pro", proxy_id: "direct" }] },
       async accounts() { calls.reads++; return { data: [account], total: 1, page: 1, pageSize: 100 } },
       async proxies() { calls.reads++; return { data: [proxy], total: 1, page: 1, pageSize: 100 } },
       async prepare(id) {
@@ -67,7 +67,7 @@ const fixture = (run, env = {}) => async () => {
       async check(ctx) { assert.equal(ctx.choice, ctx.proxyId === "direct" ? "direct" : "@" + ctx.proxyId) },
       async bind(ctx, users, oauth) {
         calls.bindings.push([ctx.choice, users, !!oauth])
-        return new Map(users.map(user => [user, { id: user[0], proxy_bound: true }]))
+        return new Map(users.map(user => [user, { id: user[0], user, plan: "Pro", proxy_id: ctx.proxyId, proxy_bound: true }]))
       },
     }
     function webFactory({ web_url, web_key }) {
@@ -259,12 +259,18 @@ test("an account saved before a binding conflict is explicitly reported and neve
   const done = await ok("oauth/" + session_id + "/callback", { code: "private-code" })
   assert.equal(done.status, "done")
   assert.equal(done.proxy_bound, false)
+  assert.equal(done.account_id, account.id)
+  assert.equal(done.plan, "Pro")
+  assert.equal(done.pin, null)
+  assert.equal(done.proxy_id, "direct")
   assert.ok(done.error)
   assert.deepEqual(await ok("oauth/" + session_id), done)
   assert.equal(calls.callbacks.length, 1)
   const result = await ok("accounts/import", { ...choice, files: [JSON.parse(file)] })
   assert.equal(result.results[0].status, "added")
   assert.equal(result.results[0].proxy_bound, false)
+  assert.equal(result.results[0].proxy_id, "direct")
+  assert.equal(result.results[0].plan, "Pro")
   assert.ok(result.results[0].error)
   assert.equal(calls.imports.length, 1)
 }))
@@ -699,7 +705,12 @@ test("file import binds only successful users and hides credentials and opaque e
   assert.equal(results[0].status, "added")
   assert.equal(results[0].user, account.user)
   assert.equal(results[0].proxy_bound, true)
+  assert.equal(results[0].plan, "Pro")
+  assert.equal(results[0].proxy_id, choice.proxy_id)
   assert.equal(results[1].status, "failed")
+  assert.equal(results[1].plan, "")
+  assert.equal(results[1].proxy_id, null)
+  assert.equal(results[1].pin, null)
   assert.notEqual(results[1].proxy_bound, true)
   assert.deepEqual(calls.imports, [["agy-cli", files, "@px1"]])
   assert.deepEqual(calls.bindings, [["@px1", [account.user], false]])

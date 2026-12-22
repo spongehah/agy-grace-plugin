@@ -105,8 +105,20 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
     if (!users.length) return new Map()
     // Magpie has already committed the login. A failed bind must not prompt
     // an automatic replay of the login or a rollback of credentials.
-    try { return await enrollment.bind(ctx, users, oauth) }
-    catch { return new Map() }
+    const bound = await enrollment.bind(ctx, users, oauth).catch(() => new Map())
+    // A conflict can leave a confirmed login using a different proxy.
+    const missing = new Set(users.map(user => user.toLowerCase()).filter(key => !bound.has(key)))
+    if (missing.size) {
+      const accounts = await enrollment.identities(ctx, missing).catch(() => [])
+      for (const account of accounts) bound.set(account.user.toLowerCase(), { ...account, proxy_bound: false })
+    }
+    return bound
+  }
+
+  function accountResult(account) {
+    if (!account) return { plan: "", proxy_id: null, proxy_bound: false }
+    const { id, user, plan, proxy_id, proxy_bound } = account
+    return { account_id: id, user, plan, proxy_id, proxy_bound }
   }
 
   async function report(flow, state, submitted, callbackError) {
@@ -129,10 +141,9 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
     if (state.state === "done") {
       const user = typeof state.user === "string" ? state.user.trim() : ""
       const bound = await bindings(flow.ctx, user ? [user] : [], true)
-      out.proxy_id = flow.ctx.proxyId
-      const account = bound.get(user.toLowerCase())
-      out.proxy_bound = account?.proxy_bound === true
-      if (account) Object.assign(out, { user, account_id: account.id })
+      const account = accountResult(bound.get(user.toLowerCase()))
+      const [pinned] = await enrollment.withPins(flow.ctx.provider, [account])
+      Object.assign(out, pinned)
       if (!out.proxy_bound) {
         const detail = reason(flow.ctx, state, [flow.native, submitted])
         out.error = "账号已录入，未能确认代理绑定" + (detail ? " · " + detail : "，请在插件中核对")
@@ -256,23 +267,11 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
     const imported = remote.length === files.length ? local.map(row => row ?? remote[index++]) : local.filter(Boolean).concat(remote)
     const users = imported.map(row => row.user).filter(Boolean)
     const bound = await bindings(ctx, users, false)
-    // Binding and identity are independent. On conflict, re-read once and
-    // only report the same account, never a replacement under that email.
-    const confirmed = new Map()
-    if (users.some(user => !bound.get(user.toLowerCase())?.proxy_bound)) {
-      const accounts = await enrollment.identities().catch(() => [])
-      for (const { user, id } of accounts) {
-        const key = user.toLowerCase()
-        const expected = ctx.before.get(key)?.id ?? bound.get(key)?.id
-        if (!expected || expected === id) confirmed.set(key, { user, account_id: id })
-      }
-    }
     const results = imported.map(({ status, user, error }) => {
-      if (status === "failed") return { status, proxy_bound: false, error }
-      const key = user.toLowerCase()
-      const account = bound.get(key)
-      if (account?.proxy_bound) return { status, user, account_id: account.id, proxy_bound: true }
-      return { status, ...confirmed.get(key), proxy_bound: false,
+      const account = accountResult(bound.get(user.toLowerCase()))
+      if (status === "failed") return { status, ...account, error }
+      if (account.proxy_bound) return { status, ...account }
+      return { status, ...account,
         error: status === "exists" ? "账号已存在，未能确认代理绑定，请核对" : "已导入，未能确认代理绑定，请核对" }
     })
     return { provider: ctx.provider, proxy_id: ctx.proxyId, verification_proxy: files.length ? "requested" : "skipped", results }

@@ -171,7 +171,7 @@ GET /v1/agy/accounts?pin=agy-cli%2F0123456789abcdef
 
 ### 指定网关请求使用的账号
 
-`GET /v1/agy/accounts` 的 `data[].pin` 和 `POST /v1/agy/accounts/import` 的 `results[].pin` 来自 Magpie 网关账号列表。Grace 按实际供应商和原登录名唯一匹配账号，原样返回网关提供的字符串。**不要用 Grace 的 `id` 或 `account_id` 拼接 `pin`**，它们可能与网关的账号 ID 不同。
+账号查询的 `data[].pin`、文件导入的 `results[].pin` 和 OAuth 完成时的 `pin` 都来自 Magpie 网关账号列表。Grace 按实际供应商和原登录名唯一匹配账号，原样返回网关提供的字符串。**不要用 Grace 的 `id` 或 `account_id` 拼接 `pin`**，它们可能与网关的账号 ID 不同。
 
 向 Magpie 网关发送模型请求时，用有相应权限的网关密钥认证，并将返回的 `pin` 作为 `X-Magpie-Account` 请求头的值。下面使用上方查询结果指定账号。
 
@@ -182,7 +182,21 @@ X-Magpie-Account: agy-cli/0123456789abcdef
 
 Grace API Key 仅供调用 Grace 接口。若登录名在候选账号中唯一，网关也接受原登录名 `user`。指定账号无法服务时，网关不会自动改用其他账号。
 
-调用方可按实例和账号 ID 保存 `pin`，无需每次推理前查询。网关暂不可用、查询超过 3 秒、无法唯一匹配或无法确认账号身份时，`pin` 为 `null`。请稍后重新查询 `GET /accounts`，无需重新导入。OAuth 响应不含 `pin`，登录完成后也可通过此查询获取。取得 `pin` 不代表登录凭据已通过验证。
+调用方可按实例和账号 ID 保存 `pin`，无需每次推理前查询。网关暂不可用、查询超过 3 秒、无法唯一匹配或无法确认账号身份时，`pin` 为 `null`。可稍后查询 `GET /accounts`，无需重新导入或授权。取得 `pin` 不代表登录凭据已通过验证。
+
+### 录入返回的账号信息
+
+OAuth 的 `status=done` 响应和文件导入的每条 `results[]` 使用相同的账号字段。录入时即可读取套餐和代理，无需再请求账号列表。
+
+| 字段 | 含义 |
+| --- | --- |
+| `account_id`、`user` | 对应 `GET /accounts` 的 `id` 和原登录名。无法确认身份时省略这两个字段。 |
+| `plan` | 本地登录记录中的套餐，与账号查询一致。未知时为 `""`。 |
+| [`pin`](#指定网关请求使用的账号) | 网关账号标识，无法获取时为 `null`。 |
+| `proxy_id` | 核对账号时实际生效的默认代理，按账号、供应商、全局顺序读取。返回命名代理 ID、`direct` 或 `null`，不返回代理地址。 |
+| `proxy_bound` | 是否已确认本次指定的账号级绑定。为 `false` 时仍可能返回原有或继承的代理，即使 ID 与请求相同，也不能据此判定绑定成功。 |
+
+无法确认身份或导入失败时，`plan` 为 `""`，`pin` 和 `proxy_id` 为 `null`，`proxy_bound` 为 `false`。
 
 如需对照原始数据，可用有权查询账号的网关密钥访问 Magpie 网关的 `GET /v1/magpie/accounts?provider=agy-cli`。若实际供应商 ID 为 `agy-cli-plugin`，请相应替换查询参数。
 
@@ -256,8 +270,10 @@ Grace API Key 仅供调用 Grace 接口。若登录名在候选账号中唯一�
 检查回调响应，或调用 `GET /oauth/{session_id}`。只有 `status=done` 且 `proxy_bound=true` 时，才能确认登录和代理绑定均已完成。回调超时或仍返回 `waiting` 时，先查询该会话，不要反复提交授权码。若会话已失效，先核对账号列表。
 
 ```json
-{"session_id":"d608d77b-60c5-4b97-804b-43e31ed5c204","status":"done","user":"user@example.com","account_id":"abc123","proxy_id":"px123","proxy_bound":true}
+{"session_id":"d608d77b-60c5-4b97-804b-43e31ed5c204","status":"done","user":"user@example.com","account_id":"abc123","plan":"Google AI Pro","pin":"agy-cli/0123456789abcdef","proxy_id":"px123","proxy_bound":true}
 ```
+
+会话完成后，回调和轮询都返回完成时保存的[账号信息](#录入返回的账号信息)。若套餐或网关标识稍后才可用，请用 `GET /accounts?account_id=...` 查询最新值。
 
 | `status` | 含义 |
 | --- | --- |
@@ -364,7 +380,7 @@ Grace 只用 agy 原生记录顶层的 `id_token_email` 匹配本机可见的 ag
 
 ### 判断导入结果
 
-HTTP 200 可能表示全部成功、部分成功或全部失败。本机匹配与排队导入使用相同的结果格式。`account_id` 对应 [`GET /accounts`](#查询代理和账号) 中的 `id`，`user` 为本机保存的原登录名。每种状态的结果都含 [`pin`](#指定网关请求使用的账号) 字段。无法确认身份时省略 `account_id` 和 `user`，并返回 `"pin": null`。
+HTTP 200 可能表示全部成功、部分成功或全部失败。本机匹配与排队导入使用相同的结果格式。请逐项读取 `results[]` 中的[账号信息](#录入返回的账号信息)。
 
 若全部在本机匹配，响应中的 `verification_proxy` 为 `skipped`。
 
@@ -373,7 +389,7 @@ HTTP 200 可能表示全部成功、部分成功或全部失败。本机匹配�
   "proxy_id": "px123",
   "verification_proxy": "skipped",
   "results": [
-    {"status":"exists","user":"user@example.com","account_id":"abc123","pin":"agy-cli/0123456789abcdef","proxy_bound":true}
+    {"status":"exists","user":"user@example.com","account_id":"abc123","plan":"Google AI Pro","pin":"agy-cli/0123456789abcdef","proxy_id":"px123","proxy_bound":true}
   ]
 }
 ```
@@ -389,17 +405,19 @@ HTTP 200 可能表示全部成功、部分成功或全部失败。本机匹配�
       "status": "exists",
       "account_id": "abc123",
       "user": "user@example.com",
+      "plan": "Google AI Pro",
       "pin": "agy-cli/0123456789abcdef",
+      "proxy_id": "direct",
       "proxy_bound": false,
       "error": "账号已存在，未能确认代理绑定，请核对"
     },
-    {"status":"added","user":"new@example.com","account_id":"abc789","pin":null,"proxy_bound":true},
-    {"status":"failed","pin":null,"proxy_bound":false,"error":"invalid_grant: Token has been expired or revoked."}
+    {"status":"added","user":"new@example.com","account_id":"abc789","plan":"","pin":null,"proxy_id":"px123","proxy_bound":true},
+    {"status":"failed","plan":"","pin":null,"proxy_id":null,"proxy_bound":false,"error":"invalid_grant: Token has been expired or revoked."}
   ]
 }
 ```
 
-顶层 `proxy_id` 表示本次选择或保存的代理。请逐项检查 `proxy_bound`，并通过 `GET /accounts` 核对当前代理。网关标识与代理绑定分别确认，第二项的 `pin` 为 `null` 不影响其绑定结果。
+顶层 `proxy_id` 表示整批选择或保存的代理。请用 `results[].proxy_id` 读取每个账号的实际代理，用 `results[].proxy_bound` 判断绑定是否成功。上例中第一项仍为直连，第二项已绑定 `px123`，即使暂时没有 `pin`。
 
 **兼容性变更** `verification_proxy` 的 `requested` 取代了 `provider_default`，表示 Grace 已将指定代理或直连选择随本批文件传给宿主。宿主可能复用已有登录，该字段不保证每条记录都发起了网络请求。全部在本机匹配时仍返回 `skipped`。
 

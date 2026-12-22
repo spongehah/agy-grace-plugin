@@ -41,6 +41,13 @@ function pageOf(rows, page, pageSize) {
   return { items: rows.slice(start, start + pageSize), total: rows.length, page, pageSize }
 }
 
+// Use the same snapshot for the login and its effective route. Never expose a proxy URL.
+function identity({ provider, settings }, { id, user, key, plan }) {
+  const choice = provider.accountProxies?.[key] || provider.proxy || settings.proxy || ""
+  return { id, user, plan: typeof plan === "string" ? plan : "",
+    proxy_id: typeof choice === "string" && choice.startsWith("@") ? choice.slice(1) : choice === "direct" ? "direct" : null }
+}
+
 // Expose only account identifiers and proxy references, never raw login records.
 export function createEnrollment(snapshot, config, assignProxy, writeProxies, gateway, store) {
   async function proxies({ q, proxy_id, page = 1, pageSize = 100 } = {}) {
@@ -101,13 +108,17 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
   }
 
   // A failed proxy bind must still be able to confirm logins beyond page one.
-  async function identities() {
-    const { rows } = await snapshot()
-    return rows.map(({ id, user }) => ({ id, user }))
+  async function identities(context, keys) {
+    const snap = await snapshot()
+    if (snap.provider.id !== context.provider) return []
+    return snap.rows.filter(row => keys.has(row.key) &&
+      (!context.before.has(row.key) || context.before.get(row.key).id === row.id))
+      .map(row => identity(snap, row))
   }
 
   async function accounts({ user, account_id, pin, page = 1, pageSize = 100 } = {}, web) {
-    const { rows, provider, settings } = await snapshot()
+    const snap = await snapshot()
+    const { rows, provider } = snap
     let matches = rows
     if (user) {
       const key = userKey(user)
@@ -122,11 +133,8 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     const { items: selected, ...meta } = pageOf(matches, page, pageSize)
     if (!selected.length) return { data: [], ...meta }
     // Only assemble account details for the requested page.
-    const items = selected.map(({ id, user, key, on, plan }) => {
-      const choice = provider.accountProxies?.[key] || provider.proxy || settings.proxy || ""
-      return { id, user, name: provider.accountNames?.[key] || user, on, plan: plan || "",
-        proxy_id: choice.startsWith("@") ? choice.slice(1) : choice === "direct" ? "direct" : null }
-    })
+    const items = selected.map(row => ({ ...identity(snap, row),
+      name: provider.accountNames?.[row.key] || row.user, on: row.on }))
     const [pinned, quotas, active] = await Promise.all([
       pin ? items.map(item => ({ ...item, pin })) : withPins(provider.id, items),
       saved("quotas.json"), cooldowns(provider.id, web),
@@ -190,7 +198,10 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     const chosen = []
     for (const row of snap.rows) {
       if (!keys.has(row.key)) continue
-      if (context.before.has(row.key) && context.before.get(row.key).id !== row.id) continue
+      const previous = context.before.get(row.key)
+      if (previous && previous.id !== row.id) continue
+      // Keep newly discovered IDs for conflict recovery, even if the write throws.
+      if (!previous) context.before.set(row.key, { id: row.id, user: row.user })
       const now = snap.provider.accountProxies?.[row.key]
       const native = oauth && !now && snap.provider.proxy === context.choice
       if (now !== context.overrides.get(row.key) && now !== context.choice && !native) continue
@@ -198,7 +209,7 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     }
     if (!chosen.length) return new Map()
     if (!context.pending && chosen.every(row => snap.provider.accountProxies?.[row.key] === context.choice)) {
-      return new Map(chosen.map(({ key, id }) => [key, { id, proxy_bound: true }]))
+      return new Map(chosen.map(row => [row.key, { ...identity(snap, row), proxy_bound: true }]))
     }
     // A different login can change the files between snapshot and exchange.
     // Retry only an unapplied local write, pinning even newly added logins.
@@ -246,10 +257,15 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     }
     Object.assign(context, target)
     const verified = await check(target)
-    const byKey = new Map(verified.rows.map(row => [row.key, row.id]))
-    return new Map(chosen.map(({ key, id }) => [key, {
-      id, proxy_bound: byKey.get(key) === id && verified.provider.accountProxies?.[key] === target.choice,
-    }]))
+    const byKey = new Map(verified.rows.map(row => [row.key, row]))
+    const bound = new Map()
+    for (const { key, id } of chosen) {
+      const row = byKey.get(key)
+      if (row?.id === id && verified.provider.accountProxies?.[key] === target.choice) {
+        bound.set(key, { ...identity(verified, row), proxy_bound: true })
+      }
+    }
+    return bound
   }
 
   // Never restore a whole file over concurrent changes. The normal delete

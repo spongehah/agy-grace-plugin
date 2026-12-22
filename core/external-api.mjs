@@ -159,12 +159,17 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
           if (signal.aborted || server?.requestIP(req) === null) throw disconnected()
           return ops.importAccounts(plan, signal, localOnly)
         }
-        // Choose an available proxy name before queuing even a token without an email.
-        // Only all-local matches may bind here. Queued work rechecks on dispatch.
-        const precheck = typeof plan.proxy === "object" || plan.records.some(record => record.key)
-        const local = precheck ? await execute(true) : null
-        const { provider, ...result } = local ?? await queue.submit(plan.keys, signal, () => execute(false), () => server?.timeout(req, 0))
+        // Keep the name across queue admission and dispatch, including token-only imports.
+        let imported
+        try {
+          const precheck = typeof plan.proxy === "object" || plan.records.some(record => record.key)
+          const local = precheck ? await execute(true) : null
+          imported = local ?? await queue.submit(plan.keys, signal, () => execute(false), () => server?.timeout(req, 0))
+        } finally {
+          plan.reservation.release()
+        }
         // Release the import slot before the read-only gateway lookup.
+        const { provider, ...result } = imported
         result.results = await enrollment.withPins(provider, result.results)
         return json(result)
       }

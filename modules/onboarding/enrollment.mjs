@@ -150,10 +150,10 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     return { data, ...meta }
   }
 
-  async function prepare(proxy, oauth = false) {
+  async function prepare(proxy, oauth = false, reservation) {
     const snap = await snapshot()
     if (snap.disabled) throw problem("Magpie 已关闭账号发现", 409)
-    const plan = typeof proxy === "string" ? null : planOne(snap.settings, snap.providers, proxy)
+    const plan = typeof proxy === "string" ? null : planOne(snap.settings, snap.providers, proxy, reservation)
     // Carry the candidate on the request's private copy through queue admission.
     // The guarded write checks it again in case another login took the name.
     if (plan) proxy.name = plan.name
@@ -163,7 +163,7 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     // Keep only the information needed to detect an intervening edit.
     const before = new Map(snap.rows.map(({ key, id, user }) => [key, { id, user }]))
     const overrides = new Map(Object.entries(snap.provider.accountProxies ?? {}))
-    return { ...selected, provider: snap.provider.id, proxyId: id, before, overrides, pending,
+    return { ...selected, provider: snap.provider.id, proxyId: id, before, overrides, pending, reservation,
       replaceDefault: oauth && id === null && snap.provider.proxy !== selected.choice,
       maskProxy: proxyMask(snap, selected.choice, proxy) }
   }
@@ -175,7 +175,7 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
       // Two requests may both have verified through the same new proxy.
       // Only an exact match can replace a planned add with a reuse.
       let plan
-      try { plan = planOne(snap.settings, snap.providers, context.pending) }
+      try { plan = planOne(snap.settings, snap.providers, context.pending, context.reservation) }
       catch { throw changed() }
       if (plan.id !== context.proxyId) {
         const saved = snap.settings.proxies?.find(p => p.id === plan.id)
@@ -251,7 +251,7 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     let createdOrRenamed = false
     if (context.pending) {
       const saved = await writeChecked(snap, context, current =>
-        writeProxies(current, data => importOne(data, current.providers, context.pending)))
+        writeProxies(current, data => importOne(data, current.providers, context.pending, context.reservation)))
       createdOrRenamed = saved.count > 0
       target = { ...context, pending: null, proxyId: saved.id, proxyName: saved.name,
         choice: "@" + saved.id, fingerprint: saved.fingerprint }

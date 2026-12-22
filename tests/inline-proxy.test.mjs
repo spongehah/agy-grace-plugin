@@ -65,9 +65,9 @@ async function fixture(t, proxies = [], listAccounts = () => []) {
   const api = createExternalAPI(manager.enrollment, { directory, webFactory: () => web })
   await api.configure(config)
 
-  async function post(path, body, status = 200) {
+  async function post(path, body, status = 200, signal) {
     const response = await api.handle(new Request("http://127.0.0.1:3487/v1/agy/" + path, {
-      method: "POST", body: JSON.stringify(body),
+      method: "POST", body: JSON.stringify(body), signal,
       headers: { authorization: "Bearer " + config.api_key, "content-type": "application/json" },
     }))
     const result = await response.json()
@@ -185,6 +185,25 @@ linux("OAuth cancellation, failed authorization and start errors never add or re
     await post("oauth/start", choice, 400)
     assert.deepEqual(await snapshot(), before)
   }
+})
+
+linux("OAuth holds its suffix across requests and releases it after a failed start or cancellation", async t => {
+  const { post, publish, web } = await fixture(t, [saved])
+  await publish([login, otherLogin])
+  const start = web.start
+  web.start = async () => { throw Object.assign(new Error("unavailable"), { status: 503 }) }
+  await post("oauth/start", { proxy: { ...proxy, host: "failed.example" } }, 503)
+  web.start = start
+  const { session_id } = await post("oauth/start", { proxy: { ...proxy, host: "waiting.example" } })
+  // A failed import sharing the connection must release only its own claim.
+  web.importFiles = async () => [{ status: "failed", error: "invalid_grant" }]
+  const failed = await post("accounts/import", { proxy: { ...proxy, host: "waiting.example" }, files: [{ token: file.token }] })
+  assert.equal(failed.results[0].status, "failed")
+  const send = (host, record) => post("accounts/import", { proxy: { ...proxy, host }, files: [record] })
+  const during = await send("during.example", file)
+  assert.equal((await post("oauth/" + session_id + "/cancel", {})).status, "canceled")
+  assert.equal(during.proxy_name, "Tokyo (2)")
+  assert.equal((await send("after.example", otherFile)).proxy_name, "Tokyo (1)")
 })
 
 linux("an endpoint changed under the same ID blocks OAuth before Web receives the callback", async t => {
@@ -800,9 +819,10 @@ async function duringImport({ web, post, calls }, inspect) {
   }
 }
 
-linux("a token-only import with a duplicate proxy name reaches queue admission without staging a change", async t => {
+linux("queue rejection, abort and timeout release the suffix without staging a proxy", async t => {
   const context = await fixture(t, [saved])
-  const { post, api, snapshot, calls, web } = context
+  const { post, api, snapshot, calls, web, publish } = context
+  await publish()
   await api.configure({ section: "queue", queue_limit: 0 })
   // Matching the active token forces even an otherwise idle worker to wait.
   const files = [{ token: otherFile.token }]
@@ -811,9 +831,42 @@ linux("a token-only import with a duplicate proxy name reaches queue admission w
     web.verifyEnrollment = async () => assert.fail("queued import reached Web")
     const full = await post("accounts/import", { proxy: { ...proxy, name: " TOKYO ", host: "other.example" }, files }, 409)
     assert.equal(full.code, "import_queue_full")
+    await api.configure({ section: "queue", queue_limit: 1 })
+    const controller = new AbortController()
+    const pending = post("accounts/import", { proxy: { ...proxy, host: "abort.example" }, files }, 499, controller.signal)
+    await waitFor(async () => (await api.configure()).queue_waiting === 1)
+    controller.abort()
+    await pending
+    await api.configure({ section: "queue", queue_limit: 1, queue_timeout_seconds: 1 })
+    const timeout = await post("accounts/import", { proxy: { ...proxy, host: "timeout.example" }, files }, 504)
+    assert.equal(timeout.code, "import_queue_timeout")
     assert.equal(calls.length, 1)
     assert.deepEqual(await snapshot(), before)
+    const next = await post("accounts/import", { proxy: { ...proxy, host: "next.example" }, files: [file] })
+    assert.equal(next.proxy_name, "Tokyo (1)")
   })
+})
+
+linux("a queued token reserves its suffix before a later local import finishes", async t => {
+  const context = await fixture(t, [saved])
+  const { post, api, publish, web, load } = context
+  await publish()
+  let queued, local, names
+  await duringImport(context, async () => {
+    web.importFiles = async () => {
+      await publish([login, otherLogin])
+      return [{ status: "added", user: otherLogin.user }]
+    }
+    queued = post("accounts/import", { proxy: { ...proxy, host: "queued.example" }, files: [{ token: otherFile.token }] })
+    await waitFor(async () => (await api.configure()).queue_waiting === 1)
+    // This local match can bind immediately but must leave the queued name free on disk.
+    local = await post("accounts/import", { proxy: { ...proxy, host: "local.example" }, files: [file] })
+    names = (await load("settings")).proxies.map(p => p.name)
+  })
+  const first = await queued
+  assert.equal(first.results[0].proxy_name, "Tokyo (1)")
+  assert.equal(local.results[0].proxy_name, "Tokyo (2)")
+  assert.deepEqual(names, ["Tokyo", "Tokyo (2)"])
 })
 
 linux("a queued import keeps its chosen suffix even if the original name becomes free", async t => {

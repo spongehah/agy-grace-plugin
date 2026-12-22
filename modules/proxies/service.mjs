@@ -328,13 +328,30 @@ function identity(url, user, pass) {
   return JSON.stringify([url, (user ?? '').trim(), (pass ?? '').trim()])
 }
 
-// An inline proxy can keep its own name. Every other saved ID, including a
-// group, occupies its name. Rechecks advance the number instead of nesting it.
-function enrollmentName(name, saved, match) {
-  const taken = new Set()
-  for (const p of saved) {
-    if (p !== match) taken.add(p.name.trim().toLowerCase())
+// Each enrollment owns one entry. Identical connections can share a name
+// without one request releasing another's claim. Never retain raw credentials.
+export function proxyNameReservation(active = new Set()) {
+  const entry = {}
+  function choose(name, saved, match, key) {
+    const taken = new Set()
+    for (const p of saved) {
+      if (p !== match) taken.add(p.name.trim().toLowerCase())
+    }
+    // Selection and registration run together without yielding to another request.
+    const connection = createHmac('sha256', signingKey).update(key).digest('hex')
+    for (const other of active) {
+      if (other.connection !== connection) taken.add(other.name)
+    }
+    const chosen = availableName(name, taken)
+    entry.name = chosen.toLowerCase()
+    entry.connection = connection
+    active.add(entry)
+    return chosen
   }
+  return { choose, release: () => active.delete(entry) }
+}
+
+function availableName(name, taken) {
   if (!taken.has(name.toLowerCase())) return name
   const suffix = / \(([1-9]\d*)\)$/.exec(name)
   const number = Number(suffix?.[1])
@@ -345,14 +362,14 @@ function enrollmentName(name, saved, match) {
   return name
 }
 
-function importPlan(settings, payload, inline = false) {
+function importPlan(settings, payload, reservation) {
   if (!Array.isArray(payload?.proxies) ||
       ![undefined, '', 'sub2api-data', 'sub2api-bundle'].includes(payload.type) ||
       ![undefined, 0, 1].includes(payload.version)) {
     throw new Error('请选择 sub2api 导出的代理 JSON 文件')
   }
   const saved = savedProxies(settings)
-  const names = inline ? null : new Set(saved.map(p => p.name.trim().toLowerCase()))
+  const names = reservation ? null : new Set(saved.map(p => p.name.trim().toLowerCase()))
   const existing = new Map()
   const endpoints = new Set()
   for (const proxy of saved) {
@@ -384,7 +401,7 @@ function importPlan(settings, payload, inline = false) {
       continue
     }
     if (proxy) matches.set(row.index, proxy.id)
-    if (inline) row.name = enrollmentName(row.name, saved, proxy)
+    if (reservation) row.name = reservation.choose(row.name, saved, proxy, key)
     else {
       // Reserve old names too so every subset of selectable rows is valid.
       const name = row.name.toLowerCase()
@@ -439,17 +456,17 @@ export function applyImport(settings, providers, payload, indices) {
 }
 
 // Preview a single connection without allocating an ID or writing settings.
-export function planOne(settings, providers, proxy) {
+export function planOne(settings, providers, proxy, reservation = proxyNameReservation()) {
   const payload = { proxies: [proxy] }
-  const plan = importPlan(settings, payload, true)
+  const plan = importPlan(settings, payload, reservation)
   const row = plan.rows[0]
   if (row.action === 'error' || row.action === 'skip') throw problem(row.reason)
   return { action: row.action, id: plan.matches.get(0) ?? null, name: row.name, url: row.url }
 }
 
-export function importOne(settings, providers, proxy) {
+export function importOne(settings, providers, proxy, reservation = proxyNameReservation()) {
   const payload = { proxies: [proxy] }
-  const plan = importPlan(settings, payload, true)
+  const plan = importPlan(settings, payload, reservation)
   const { count } = applyPlan(settings, payload, [0], plan)
   const id = plan.matches.get(0)
   const saved = settings.proxies.find(p => p.id === id)

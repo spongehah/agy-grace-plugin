@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { problem } from "../../core/gateway.mjs"
 import { diagnostic } from "../../core/diagnostic.mjs"
 import { disconnected } from "../../core/import-queue.mjs"
+import { proxyNameReservation } from "../proxies/service.mjs"
 import { checkSize, importRecords } from "./files.mjs"
 
 const flowLifetime = 10 * 60_000
@@ -50,6 +51,7 @@ function proxyChoice(body) {
 // Use an opaque Grace session ID, never a caller-supplied Magpie flow ID.
 export function createAccountAPI(enrollment, web, webKey, maxFlows) {
   const flows = new Map()
+  const reservedNames = new Set()
   let starting = 0
 
   // HTTP errors, terminal OAuth states and individual file failures use the
@@ -78,6 +80,7 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
 
   function remove(flow) {
     clearTimeout(flow.timer)
+    flow.ctx?.reservation?.release()
     flows.delete(flow.id)
   }
 
@@ -152,6 +155,7 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
       out.error = reason(flow.ctx, state, [flow.native, submitted]) || callbackError || "登录失败，请核对 agy-cli 状态或重新授权"
     } else if (state.state !== "canceled") throw problem("无法识别登录状态", 502)
     flow.final = out
+    flow.ctx.reservation?.release()
     flow.ctx = null
     expireLater(flow)
     return out
@@ -163,9 +167,10 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
     if (starting + waiting.length >= maxFlows) throw problem("已有 " + maxFlows + " 个授权正在进行，请先完成或取消其中一个", 409)
     // Reserve before the first await so simultaneous starts share the limit.
     starting++
+    const reservation = proxyNameReservation(reservedNames)
     let flow
     try {
-      const ctx = await enrollment.prepare(proxyChoice(body), true)
+      const ctx = await enrollment.prepare(proxyChoice(body), true, reservation)
       await web.verifyEnrollment()
       const state = await upstream(ctx, () => web.start(ctx.choice))
       if (!state?.id) throw problem(reason(ctx, state) || "未取得登录会话", 502)
@@ -175,6 +180,7 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
       flows.set(flow.id, flow)
       return result
     } catch (error) {
+      reservation.release()
       if (flow) await web.cancel(flow.native).catch(() => {})
       throw error
     } finally { starting-- }
@@ -228,11 +234,11 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
     const proxy = proxyChoice(body)
     const secrets = []
     const { records, keys } = importRecords(body.files, secrets)
-    return { proxy, records, secrets, keys }
+    return { proxy, records, secrets, keys, reservation: proxyNameReservation(reservedNames) }
   }
 
-  async function importAccounts({ proxy, records, secrets }, signal, localOnly) {
-    const ctx = await enrollment.prepare(proxy)
+  async function importAccounts({ proxy, records, secrets, reservation }, signal, localOnly) {
+    const ctx = await enrollment.prepare(proxy, false, reservation)
     const files = []
     const local = records.map(record => {
       const login = record.key && ctx.before.get(record.key)

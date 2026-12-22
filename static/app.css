@@ -138,6 +138,7 @@ dialog { width:min(660px, 95vw); color:var(--text); background:var(--card); bord
 dialog::backdrop { background:#10222f66 }
 dialog .bar { padding:14px 0 0 }
 dialog #body { margin-top:14px; overflow-wrap:anywhere }
+dialog:has(#removeAccount) #commit { background:var(--bad); border-color:var(--bad) }
 dialog[open]:has(#preferenceFields) { display:flex; flex-direction:column; width:min(700px,95vw) }
 dialog:has(#preferenceFields) #body { overflow:auto; min-height:0; padding:0 5px }
 #preferenceFields { margin:0; padding:0; border:0; min-width:0 }

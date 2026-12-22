@@ -203,6 +203,11 @@ export function createGateway({ address = process.env.MAGPIE_ADDR, keyDirectory 
       const row = state.providers.find(p => p.id === id && p.account?.builtin === "agy-cli")
       if (row?.account.logins?.find(l => l.user === user)?.on !== on) throw problem("未能确认开关状态，请刷新核对", 409)
     },
+    async forget(id, user) {
+      // Magpie's native removal can wait up to 30 seconds for the plugin to sign out.
+      const state = await call("admin/login/forget", { agent: id, user }, undefined, 40000)
+      if (!Array.isArray(state?.providers)) throw problem("未能确认移除结果，请刷新列表核对", 502)
+    },
     async refresh(id, user) {
       if (!user || !id) throw problem("请选择一个账号")
       // A refresh returns all visible cards, including unrelated failures.

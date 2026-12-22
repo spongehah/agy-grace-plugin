@@ -187,6 +187,64 @@ test("account operations are scoped and keep the last active login", () => fixtu
   assert.deepEqual(calls, [["agy-cli", "B@x"], ["agy-cli", "A@x", false]])
 }))
 
+test("removing an account requires the confirmed login and a fresh revision", () => fixture(async ({ manager, gateway, calls, load, save }) => {
+  gateway.live = async id => ({ id, account: { builtin: "agy-cli", logins: await load("logins") } })
+  gateway.forget = async (...args) => calls.push(args)
+  const { revision } = await manager.state()
+  for (const id of ["", ["0"], 0]) await assert.rejects(manager.removeaccount({ id, revision }), { status: 400 })
+  await assert.rejects(manager.removeaccount({ id: "missing", revision }), { status: 409 })
+  const logins = await load("logins")
+  logins[0].user = "replacement@x"
+  await save("logins", logins)
+  await assert.rejects(manager.removeaccount({ id: "0", revision }), { status: 409 })
+  assert.deepEqual(calls, [])
+
+  // A successful Admin reply alone cannot confirm that the login disappeared.
+  await assert.rejects(manager.removeaccount({ id: "0", revision: (await manager.state()).revision }), { status: 502 })
+  assert.deepEqual(calls, [["agy-cli", "replacement@x"]])
+  const current = (await manager.state()).revision
+  gateway.live = async () => ({ account: { logins: [{ user: "other@x" }] } })
+  await assert.rejects(manager.removeaccount({ id: "0", revision: current }), { status: 409 })
+  gateway.live = async () => null
+  await assert.rejects(manager.removeaccount({ id: "0", revision: current }), { status: 403 })
+  assert.equal(calls.length, 1)
+}))
+
+test("only a paired POST can remove the sole account through its resolved Admin provider", () => fixture(async ({ dir, load, save }) => {
+  const agent = "agy-cli-plugin", session = "a".repeat(64), host = "127.0.0.1:3487"
+  await save("providers", { providers: [{ id: "agy-cli", chat: "https://custom.example" }, { ...provider, id: agent }] })
+  const calls = []
+  let fail = true
+  const gateway = createGateway({ address: "0.0.0.0:4789", getKey: async () => "hidden-admin", async request(url, opts) {
+    if (opts.method === "GET") return Response.json({ providers: [{ id: agent, account: { builtin: "agy-cli", logins: [{ user: "A@x" }] } }] })
+    calls.push([url, opts.method, opts.headers.Authorization, JSON.parse(opts.body)])
+    if (fail) throw new Error("hidden-admin")
+    // Simulate Magpie hiding the agent's own login and omitting the empty provider.
+    const logins = await load("logins")
+    logins[0].hidden = "hidden-mark"
+    await save("logins", logins)
+    return Response.json({ providers: [], extra: "hidden-reply" })
+  } })
+  const manager = createManager(createStore(dir), gateway, dir)
+  const { revision, accounts: [row] } = await manager.state()
+  assert.equal(row.name, "alpha")
+  const serve = handler(manager, session, 3487)
+  const post = token => serve(new Request("http://" + host + "/api/removeaccount", {
+    method: "POST", body: JSON.stringify({ id: row.id, revision }),
+    headers: { host, "content-type": "application/json", "X-Grace-Session": token },
+  }))
+  assert.equal((await post("b".repeat(64))).status, 403)
+  assert.deepEqual(calls, [])
+  const error = await post(session)
+  assert.equal(error.status, 503)
+  assert.doesNotMatch(await error.text(), /hidden/)
+  const expected = ["http://127.0.0.1:4789/v1/magpie/admin/login/forget", "POST", "Bearer hidden-admin", { agent, user: "A@x" }]
+  assert.deepEqual(calls, [expected])
+  fail = false
+  assert.deepEqual(await (await post(session)).json(), { ok: true })
+  assert.deepEqual(calls, [expected, expected])
+}, 1))
+
 test("toggles run together while primary promotion waits for the other changes", () => fixture(async ({ manager, gateway }) => {
   const { revision } = await manager.state()
   const seen = []
@@ -493,6 +551,7 @@ test("only a paired frame can call explicit service routes", async () => {
     assert.equal((await result).status, 403)
   }
   assert.equal((await get("toggle", key)).status, 404)
+  assert.equal((await get("removeaccount", key)).status, 404)
   assert.equal((await get("constructor", key)).status, 404)
   assert.deepEqual(await (await get("state", key)).json(), { accounts: [] })
 })
@@ -524,6 +583,7 @@ test("overlapping writes receive conflict until the pending change finishes", as
   const pending = post("toggle")
   await ready
   assert.equal((await post("proxy")).status, 409)
+  assert.equal((await post("removeaccount")).status, 409)
   finish({ results: [] })
   assert.equal((await pending).status, 200)
   assert.equal((await post("proxy")).status, 200)

@@ -6,7 +6,7 @@ import { checkPort, serviceProof } from "./core/port.mjs"
 import { previewPage } from "./modules/proxies/preview.mjs"
 
 const routes = new Set(["GET state", "GET lanes", "GET usage", "GET costs", "GET onboarding", "POST onboarding", "POST proxy", "POST probe", "POST preview", "POST import",
-  "POST toggle", "POST refresh", "POST admin", "POST testmodels", "POST testaccount", "POST saveproxy", "POST deleteproxies",
+  "POST toggle", "POST removeaccount", "POST refresh", "POST admin", "POST testmodels", "POST testaccount", "POST saveproxy", "POST deleteproxies",
   "GET settings", "POST settings", "POST checkport", "POST refreshbatch", "GET refreshbatch", "POST stoprefresh", "POST dismissrefresh",
   "POST testaccounts", "POST probebatch", "GET proxyoptions"])
 const types = { "index.html": "text/html", "app.css": "text/css", "app.js": "text/javascript", "account-test.js": "text/javascript",
@@ -91,7 +91,7 @@ export function handler(manager, session, port, external = createExternalAPI(man
       if (op === "settings" && !body) return json(await settings())
       if (op === "testaccounts" || op === "probebatch") return streamTests(req, headers, manager[op], body)
       if (op === "testaccount" || op === "probe") return json(await manager[op](body, req.signal))
-      const write = ["proxy", "import", "toggle", "admin", "saveproxy", "deleteproxies", "settings", "onboarding", "checkport"].includes(op)
+      const write = ["proxy", "import", "toggle", "removeaccount", "admin", "saveproxy", "deleteproxies", "settings", "onboarding", "checkport"].includes(op)
       if (write && writing) throw problem("另一项操作尚未完成，请刷新后重试", 409)
       if (write) writing = true
       try {

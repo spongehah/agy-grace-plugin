@@ -251,6 +251,7 @@ function costLabel(id, usage) {
 function accountRow(a) {
   const id = esc(a.id), checked = selected.has(a.id), open = openRows.has(a.id), u = usageOf(a)
   const joined = a.joinedAt ? new Date(a.joinedAt) : null
+  const admin = state.admin ? "" : ' disabled title="需配置本机 Admin 密钥并启用 agy-cli"'
   return '<tr data-id="'+id+'" class="'+(checked?"checked":"")+'"><td><input type="checkbox" aria-label="选择 '+esc(a.user)+'" '+(checked?"checked":"")+'></td>'+
     '<td><button class="expand" data-action="expand" aria-expanded="'+open+'"><span title="'+esc(a.user)+'">'+esc(a.name || a.user)+'</span></button>'+
     '<button class="copy-name" data-action="copy" title="复制账号名称" aria-label="复制账号名称"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/></svg></button>'+
@@ -261,7 +262,8 @@ function accountRow(a) {
     '<td title="'+date(a.lastUsed)+'">'+ago(a.lastUsed)+'</td>'+
     '<td class="actions"><button data-action="test" title="测试此账号的模型连接">测试</button>'+
     '<button data-action="refresh" title="读取此账号的官方额度">刷新</button>'+
-    '<button data-action="proxy">代理</button><button data-action="'+(a.on?'off" class="danger':'on')+'" '+(state.admin?"":'disabled title="需配置本机 Admin 密钥"')+'>'+(a.on?"停用":"启用")+'</button></td></tr>'+(open ? details(a) : "")
+    '<button data-action="proxy">代理</button><button data-action="'+(a.on?'off" class="danger':'on')+'"'+admin+'>'+(a.on?"停用":"启用")+'</button>'+
+    '<button data-action="remove" class="danger"'+admin+'>移除</button></td></tr>'+(open ? details(a) : "")
 }
 // A saved proxy ID survives edits. Scope selections and readings to its current connection.
 const proxySelection = new Map(), probeResults = new Map()
@@ -714,6 +716,26 @@ function edit(action, accounts) {
     })
   }
 }
+function removeAccount(account) {
+  const { id, user, name } = account, { revision } = state
+  const label = name && name !== user ? esc(name)+"（"+esc(user)+"）" : esc(user)
+  dialog("确认移除账号", '<p id="removeAccount">从 Magpie 移除 <b>'+label+'</b>？</p>'+
+    '<p>移除后，Magpie 将不再使用此账号发送请求。再次使用需要重新添加，Google 账号本身不会被删除。</p>',
+    "确认移除", async () => {
+      try { await api("removeaccount",{id,revision}) }
+      catch (error) {
+        dialog("未能确认移除结果", "<p>"+esc(error.message)+"</p>", "", null)
+        reload(true)
+        return
+      }
+      openRows.delete(id)
+      clearSelection()
+      modal.close()
+      notify("已移除账号 "+user)
+      reload(true)
+    })
+}
+
 function editProxy(proxy) {
   if (proxy && !proxy.editable) return
   const revision = state.proxyRevision
@@ -840,6 +862,7 @@ $("rows").onclick = event => {
   const account = state.accounts.find(a => a.id===id)
   if (!account) return
   if (action==="copy") return copyName(account.name || account.user)
+  if (action==="remove") return removeAccount(account)
   if (action==="expand") {
     if (openRows.has(id)) openRows.delete(id)
     else openRows.add(id)

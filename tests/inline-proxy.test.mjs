@@ -802,14 +802,16 @@ linux("a confirmed existing login keeps its identity when its proxy binding fail
   assert.deepEqual(calls, [])
 })
 
-linux("a confirmed upstream update can have a pin even when the local binding fails", async t => {
-  const { publish, post, store, web, lookups } = await fixture(t, [saved], () => [firstPin])
+linux("a confirmed upstream update keeps its quota plan and pin even when the local binding fails", async t => {
+  const { publish, post, store, web, lookups, save } = await fixture(t, [saved], () => [firstPin])
   await publish()
+  await save("quotas", { "agy-cli/new@example.com": { quota: { plan: "Google AI Ultra" } } })
   web.importFiles = async () => [{ status: "updated", user: login.user }]
   store.update = async () => { throw new Error("private-write-failure") }
   const { results } = await post("accounts/import", { proxy_id: "jp", files: [{ token: file.token }] })
   assert.equal(results[0].status, "updated")
   assert.equal(results[0].proxy_bound, false)
+  assert.equal(results[0].plan, "Google AI Ultra")
   assert.equal(results[0].account_id, login.id)
   assert.equal(results[0].pin, firstPin.pin)
   assert.deepEqual(lookups, [["agy-cli", false]])

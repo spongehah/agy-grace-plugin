@@ -210,7 +210,7 @@ export function createManager(store, gateway, directory) {
     }
     const live = snap.live && { ...snap.live, byUser }
     if (disabled) warnings.push("Magpie 已关闭订阅账号发现")
-    else if (!live) warnings.push("仅显示文件快照，实时状态和启停需要本机 Admin 密钥及已启用的 agy-cli")
+    else if (!live) warnings.push("仅显示文件快照，实时状态、启停和移除账号需要本机 Admin 密钥及已启用的 agy-cli")
     if (Object.keys(settings.modelProxies ?? {}).some(k => k.startsWith(id + "/"))) warnings.push("部分模型使用独立代理，优先于账号默认代理")
 
     const needLanes = query.sort === "busy" || query.status === "in-flight"
@@ -386,6 +386,24 @@ export function createManager(store, gateway, directory) {
     return assignProxy(snap, chosen, choice)
   }
 
+  async function removeaccount({ id, revision }) {
+    if (typeof id !== "string" || !id.trim()) throw problem("请选择要移除的账号")
+    const snap = await snapshot(true)
+    if (revision !== snap.revision) throw stale()
+    const [login] = selected(snap, [id])
+    if (!snap.live) throw problem("无法核对账号，请检查本机 Admin 密钥和 agy-cli 状态", 403)
+    if (!snap.live.account.logins?.some(row => row.user === login.user)) throw stale()
+    // Only Magpie can forget a sign-in and promote the next account. Never
+    // retry a destructive request or send a caller-supplied login name.
+    await gateway.forget(snap.provider.id, login.user)
+    const latest = await snapshot()
+    if (latest.disabled || latest.rows.some(row => row.id === id || row.key === login.key)) {
+      throw problem("未能确认账号已移除，请刷新列表核对", 502)
+    }
+    identities = null
+    return { ok: true }
+  }
+
   function assignProxy(snap, chosen, choice, nativeDefault) {
     if (typeof choice !== "string" || choice.trim() !== choice) throw problem("代理设置无效")
     if (choice.startsWith("@")) {
@@ -467,5 +485,5 @@ export function createManager(store, gateway, directory) {
     hasAdmin: () => gateway.hasAdmin(), admin: ({ key }) => gateway.configure(key),
     saveproxy: data => editProxies(data, false), deleteproxies: data => editProxies(data, true),
     preview: data => imports(data, false), import: data => imports(data, true),
-    proxy: data => change(data, false), toggle: data => change(data, true) }
+    proxy: data => change(data, false), toggle: data => change(data, true), removeaccount }
 }

@@ -26,7 +26,7 @@ function concurrency(value, fallback) {
   return Number.isSafeInteger(n) && n > 0 ? n : fallback
 }
 
-export function createExternalAPI(enrollment, { directory = join(homedir(), ".config/agy-grace-plugin"), port = defaultPort, webFactory = createWebClient, sessionKey, isCurrent = () => false, env = process.env } = {}) {
+export function createExternalAPI(enrollment, { directory = join(homedir(), ".config/agy-grace-plugin"), port = defaultPort, webFactory = createWebClient, runCurl, sessionKey, isCurrent = () => false, env = process.env } = {}) {
   let runtime
   const imports = concurrency(env.AGY_CLI_IMPORT_CONCURRENCY, 4)
   const logins = concurrency(env.AGY_CLI_OAUTH_CONCURRENCY, 8)
@@ -157,13 +157,15 @@ export function createExternalAPI(enrollment, { directory = join(homedir(), ".co
           if (ops !== runtime?.ops || hash(JSON.stringify(current)) !== fingerprint) throw unauthorized()
           if (remote && !await listener.accepts(remote, current)) throw problem("远程监听已失效", 403)
           if (signal.aborted || server?.requestIP(req) === null) throw disconnected()
-          return ops.importAccounts(plan, signal, localOnly)
+          return ops.importAccounts(plan, signal, localOnly, runCurl)
         }
         // Keep the name across queue admission and dispatch, including token-only imports.
         let imported
         try {
-          const precheck = typeof plan.proxy === "object" || plan.records.some(record => record.key)
+          const precheck = plan.proxy !== "direct" || plan.records.some(record => record.key)
           const local = precheck ? await execute(true) : null
+          // Three probes plus the host's import can exceed the socket idle timeout even without waiting.
+          if (!local && plan.proxy !== "direct") server?.timeout(req, 0)
           imported = local ?? await queue.submit(plan.keys, signal, () => execute(false), () => server?.timeout(req, 0))
         } finally {
           plan.reservation.release()

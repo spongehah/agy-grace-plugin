@@ -2,6 +2,7 @@ import { execFile } from "node:child_process"
 import { isIP } from "node:net"
 
 const trace = "https://www.cloudflare.com/cdn-cgi/trace"
+const ipify = "https://api64.ipify.org"
 const fail = error => ({ ok: false, error })
 
 // curl reads the proxy (including its credentials) only from stdin. Do not
@@ -47,7 +48,11 @@ function failure(code, http) {
   return fail("无法通过该代理访问测试地址")
 }
 
-export async function testProxy(proxy, timeout = 10000, run = runCurl, signal) {
+export function testImportProxy(proxy, timeout, signal, run) {
+  return testProxy(proxy, timeout, run, signal, ipify)
+}
+
+export async function testProxy(proxy, timeout = 10000, run = runCurl, signal, endpoint = trace) {
   if (signal?.aborted) return fail("测试已停止")
   let addr
   try { addr = connection(proxy) } catch { /* Never expose a URL parsing error. */ }
@@ -55,7 +60,7 @@ export async function testProxy(proxy, timeout = 10000, run = runCurl, signal) {
   try {
     // -q must come first to disable .curlrc. No redirects or direct retries.
     const args = ["-q", "--silent", "--config", "-", "--noproxy", "", "--max-time", String(timeout / 1000),
-      "--max-filesize", "16384", "--write-out", "\\n%{json}", trace]
+      "--max-filesize", "16384", "--write-out", "\\n%{json}", endpoint]
     const { code, stdout } = await run(args, 'proxy = "' + addr + '"\n', timeout, signal)
     if (signal?.aborted) return fail("测试已停止")
     const end = stdout.lastIndexOf("\n")
@@ -66,7 +71,7 @@ export async function testProxy(proxy, timeout = 10000, run = runCurl, signal) {
     if (info.proxy_used === 0 || (addr.startsWith("http") && info.http_connect !== 200)) return fail("请求未通过该代理")
     const body = stdout.slice(0, end)
     if (end < 0 || Buffer.byteLength(body) > 16384) return fail("测试响应异常")
-    const ip = /^ip=(.*)$/m.exec(body)?.[1].trim()
+    const ip = endpoint === ipify ? body.trim() : /^ip=(.*)$/m.exec(body)?.[1].trim()
     if (!isIP(ip)) return fail("未获取到出口 IP")
     const loc = /^loc=([A-Z]{2}|T1)$/m.exec(body)?.[1] ?? ""
     // Like Magpie, exclude connection setup from the round trip. curl before

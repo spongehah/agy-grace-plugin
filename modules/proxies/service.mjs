@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import { problem } from '../../core/gateway.mjs'
 import { pageOf } from '../accounts/list.mjs'
-import { testProxy } from './probe.mjs'
+import { testImportProxy, testProxy } from './probe.mjs'
 
 // Never expose a saved login, SSH key, query string or the imported proxy_key.
 function address(raw) {
@@ -225,6 +225,16 @@ async function probeSaved(proxy, byID, test, signal) {
     }
   }
   return best ?? { ok: false, error: '测试时间内没有可连接的成员' }
+}
+
+// Probe the exact route selected for this import, without sharing a UI probe.
+export async function probeImportProxy(proxy, saved, signal, runCurl) {
+  const byID = proxy.members?.length ? new Map(saved.map(p => [p.id, p])) : null
+  const test = (member, timeout) => testImportProxy(member, timeout, signal, runCurl)
+  for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
+    if ((await probeSaved(proxy, byID, test, signal)).ok) return true
+  }
+  return false
 }
 
 export function createProbe(store, test = (proxy, timeout, signal) => testProxy(proxy, timeout, undefined, signal)) {

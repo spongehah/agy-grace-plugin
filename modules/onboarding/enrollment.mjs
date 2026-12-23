@@ -2,7 +2,7 @@ import { problem } from "../../core/gateway.mjs"
 import { maskValues } from "../../core/diagnostic.mjs"
 import { gatewayLogins } from "../accounts/pins.mjs"
 import { accountLimits, planOf } from "../accounts/status.mjs"
-import { deleteProxies, importOne, listProxies, planOne, savedProxies } from "../proxies/service.mjs"
+import { deleteProxies, importOne, listProxies, planOne, probeImportProxy, savedProxies } from "../proxies/service.mjs"
 
 const userKey = user => user.trim().toLowerCase()
 const changed = () => problem("代理或账号已发生变化，请核对绑定", 409)
@@ -169,6 +169,11 @@ export function createEnrollment(snapshot, config, assignProxy, writeProxies, ga
     if (plan) proxy.name = plan.name
     const id = plan ? plan.id : proxy
     const selected = id === null ? { choice: loginURL(plan.url, proxy) } : proxyFor(snap, id)
+    if (!oauth && id !== "direct") {
+      const saved = snap.settings.proxies
+      const target = id === null ? { url: plan.url, user: proxy.username, pass: proxy.password } : saved.find(p => p.id === id)
+      selected.probe = (signal, runCurl) => probeImportProxy(target, saved, signal, runCurl)
+    }
     const pending = plan && plan.action !== "reuse" ? proxy : null
     // Keep only the information needed to detect an intervening edit.
     const before = new Map(snap.rows.map(({ key, id, user }) => [key, { id, user }]))

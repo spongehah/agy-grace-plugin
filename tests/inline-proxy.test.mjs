@@ -16,7 +16,12 @@ const login = { id: "new-id", user: "New@example.com", home: "agy-cli#new", agen
 const file = { token: { refresh_token: "private-refresh" }, id_token_email: login.user }
 const config = { enabled: true, web_url: "http://127.0.0.1:3430", web_key: "private-web", api_key: "A_".repeat(20) }
 
-async function fixture(t, proxies = [], listAccounts = () => []) {
+function ipify(body = "203.0.113.42", status = 200) {
+  const info = { response_code: status, http_connect: 200, proxy_used: 1, time_starttransfer: 0.2 }
+  return { code: 0, stdout: body + "\n" + JSON.stringify(info) }
+}
+
+async function fixture(t, proxies = [], listAccounts = () => [], runCurl = async () => ipify()) {
   const directory = await mkdtemp(join(tmpdir(), "grace-inline-"))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const save = (name, data) => writeFile(join(directory, name + ".json"), JSON.stringify(data))
@@ -62,7 +67,7 @@ async function fixture(t, proxies = [], listAccounts = () => []) {
       return listAccounts()
     },
   }, directory)
-  const api = createExternalAPI(manager.enrollment, { directory, webFactory: () => web })
+  const api = createExternalAPI(manager.enrollment, { directory, webFactory: () => web, runCurl })
   await api.configure(config)
 
   async function post(path, body, status = 200, signal) {
@@ -878,6 +883,81 @@ async function duringImport({ web, post, calls }, inspect) {
     await pending
   }
 }
+
+linux("an unavailable inline proxy fails before a full queue and releases its reserved name", async t => {
+  const probes = []
+  const context = await fixture(t, [saved], undefined, async (args, stdin) => {
+    probes.push({ args, stdin })
+    return { code: 28, stdout: "private-timeout" }
+  })
+  const { post, api, publish, snapshot, calls } = context
+  await publish()
+  await api.configure({ section: "queue", queue_limit: 0 })
+  await duringImport(context, async () => {
+    const before = await snapshot()
+    // The same token would have to wait behind the active direct import.
+    const body = { proxy: { ...proxy, host: "down.example" }, files: [{ token: otherFile.token }] }
+    assert.deepEqual(await post("accounts/import", body, 400), { error: "代理Tokyo (1)不可用" })
+    assert.equal(probes.length, 3)
+    for (const { args, stdin } of probes) {
+      assert.ok(args.includes("https://api64.ipify.org"))
+      assert.doesNotMatch(JSON.stringify(args), /private-/)
+      assert.equal(stdin, 'proxy = "socks5h://private-login:private-password@down.example:1080"\n')
+    }
+    assert.equal(calls.length, 1)
+    assert.deepEqual(await snapshot(), before)
+    const local = await post("accounts/import", { proxy: { ...proxy, host: "next.example" }, files: [file] })
+    assert.equal(local.proxy_name, "Tokyo (1)")
+    assert.equal(probes.length, 3)
+  })
+})
+
+linux("token-only imports retry the saved proxy twice and stop after a valid ipify reply", async t => {
+  const probes = []
+  const replies = [ipify("203.0.113.42", 503), ipify("private-error"), ipify("2001:db8::1\n")]
+  const { post, calls } = await fixture(t, [saved], undefined, async (_, stdin) => {
+    probes.push(stdin)
+    return replies.shift()
+  })
+  const result = await post("accounts/import", { proxy_id: saved.id, files: [{ token: file.token }] })
+  assert.deepEqual(probes, Array(3).fill('proxy = "socks5h://private-login:private-password@proxy.example:1080"\n'))
+  assert.equal(calls.length, 1)
+  assert.equal(result.results[0].proxy_bound, true)
+})
+
+linux("disconnecting during the proxy check stops retries and import", async t => {
+  const controller = new AbortController()
+  let attempts = 0
+  const { post, calls } = await fixture(t, [saved], undefined, async () => {
+    attempts++
+    controller.abort()
+    return { code: 28, stdout: "" }
+  })
+  await post("accounts/import", { proxy_id: saved.id, files: [file] }, 499, controller.signal)
+  assert.equal(attempts, 1)
+  assert.deepEqual(calls, [])
+})
+
+linux("a queued import cannot use a saved proxy changed after its check", async t => {
+  let attempts = 0
+  const context = await fixture(t, [saved], undefined, async () => {
+    attempts++
+    return ipify()
+  })
+  const { post, api, calls, load, save } = context
+  let pending
+  await duringImport(context, async () => {
+    pending = post("accounts/import", { proxy_id: saved.id, files: [otherFile, file] }, 409)
+    await waitFor(async () => (await api.configure()).queue_waiting === 1)
+    assert.equal(attempts, 1)
+    const settings = await load("settings")
+    settings.proxies[0].url = "http://replacement.example:8080"
+    await save("settings", settings)
+  })
+  assert.match((await pending).error, /代理已变更/)
+  assert.equal(attempts, 1)
+  assert.equal(calls.length, 1)
+})
 
 linux("queue rejection, abort and timeout release the suffix without staging a proxy", async t => {
   const context = await fixture(t, [saved])

@@ -237,8 +237,13 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
     return { proxy, records, secrets, keys, reservation: proxyNameReservation(reservedNames) }
   }
 
-  async function importAccounts({ proxy, records, secrets, reservation }, signal, localOnly) {
+  async function importAccounts(plan, signal, localOnly, runCurl) {
+    const { proxy, records, secrets, reservation } = plan
     const ctx = await enrollment.prepare(proxy, false, reservation)
+    // A named route may have been edited while the request waited.
+    if (plan.proxyFingerprint && plan.proxyFingerprint !== ctx.fingerprint) {
+      throw problem("代理已变更，请核对后重新提交", 409)
+    }
     const files = []
     const local = records.map(record => {
       const login = record.key && ctx.before.get(record.key)
@@ -254,7 +259,16 @@ export function createAccountAPI(enrollment, web, webKey, maxFlows) {
     })
     // Stop before dispatch, but always reconcile an import once submitted.
     if (signal.aborted) throw disconnected()
-    if (files.length && localOnly) return null
+    if (files.length && localOnly) {
+      // Only the preflight may retry, never the Web import.
+      if (ctx.probe) {
+        const available = await ctx.probe(signal, runCurl)
+        if (signal.aborted) throw disconnected()
+        if (!available) throw problem("代理" + (proxy.name ?? ctx.proxyName) + "不可用")
+        if (typeof proxy === "string") plan.proxyFingerprint = ctx.fingerprint
+      }
+      return null
+    }
     // One batch, one explicit verification route. Never retry without it.
     checkSize(files, ctx.choice, ctx.provider)
     if (files.length) {
